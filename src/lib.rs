@@ -1,5 +1,7 @@
 //! Vox desktop client contracts.
 
+pub mod sframe;
+
 use sha2::{Digest, Sha256};
 use std::{net::Ipv6Addr, str::FromStr};
 
