@@ -99,7 +99,7 @@ pub fn show(client: Client) {
             }
             cx.new(|cx| AuthView::new(client, handle, window, cx))
         }) {
-            eprintln!("Could not open the Vox account window: {error}");
+            eprintln!("Could not open the Vox account window: {error:#}");
             cx.quit();
         }
     });
