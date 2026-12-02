@@ -78,6 +78,10 @@ impl Client {
 
     pub async fn device_catalog(&self, username: &str, session: &str) -> Result<DeviceSnapshot> {
         self.register_device(username, session).await?;
+        self.bound_device_catalog(username, session).await
+    }
+
+    async fn bound_device_catalog(&self, username: &str, session: &str) -> Result<DeviceSnapshot> {
         let records = match self
             .call(Operation::ListDevices {
                 session: session.into(),

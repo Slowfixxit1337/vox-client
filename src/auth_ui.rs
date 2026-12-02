@@ -271,6 +271,13 @@ impl AuthView {
         clip_card(window);
         let mut shape_size = (window.viewport_size(), window.scale_factor());
         let subscriptions = vec![
+            cx.observe_window_activation(window, |view, window, cx| {
+                if window.is_window_active() {
+                    view.refresh_direct(window, cx);
+                } else {
+                    view.check_dm_notifications(window, cx);
+                }
+            }),
             cx.subscribe_in(&social.target, window, |view, _, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     view.send_friend_request(window, cx);

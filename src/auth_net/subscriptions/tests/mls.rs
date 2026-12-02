@@ -899,6 +899,16 @@ async fn wss_direct_chat_reopens_and_keeps_mls_state() -> anyhow::Result<()> {
         )
         .await?;
     assert_eq!(late.messages.len(), 4);
+    assert_eq!(
+        bob.pending_dm_notifications("Bob", &b).await?,
+        vec![b_request.id]
+    );
+    assert!(bob.pending_dm_notifications("Bob", &b).await?.is_empty());
+    let (_, activated) = bob.open_notified_dm("Bob", &b, b_request.id).await?;
+    assert_eq!(
+        activated.messages.last().context("missing message")?.text,
+        "after archive boundary"
+    );
 
     let bob_other = client_at(root.path(), bound, "bob-chat-other")?;
     let other_session = sign_in(&bob_other, "Bob").await?;
@@ -913,6 +923,7 @@ async fn wss_direct_chat_reopens_and_keeps_mls_state() -> anyhow::Result<()> {
             .is_err()
     );
     assert!(!denied_path.exists());
+    assert!(bob.open_notified_dm("Bob", &b, b_request.id).await.is_err());
     let snapshot = bob_other.import_dm_archive("Bob", portable.path(), &imported_key)?;
     assert_eq!(snapshot.entries.len(), 3);
     assert!(matches!(&snapshot.entries[0], Entry::Text { text, mine: false } if text == secret));

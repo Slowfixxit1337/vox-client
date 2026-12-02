@@ -1,3 +1,4 @@
+use super::dm_notifications::Notifications;
 use super::*;
 use crate::auth_net::archive::{Archive, Entry, RecoveryKey};
 use crate::auth_net::{DeviceSnapshot, DirectChat, TrustState};
@@ -24,6 +25,9 @@ pub(super) struct DirectView {
     archive: Option<Arc<Archive>>,
     archive_busy: bool,
     archive_notice: Option<&'static str>,
+    notifications: Option<Notifications>,
+    notification_check: bool,
+    notification_check_queued: bool,
     _fingerprint_submit: Subscription,
     _message_submit: Subscription,
     _message_search: Subscription,
@@ -98,6 +102,9 @@ impl DirectView {
             archive: None,
             archive_busy: false,
             archive_notice: None,
+            notifications: None,
+            notification_check: false,
+            notification_check_queued: false,
             _fingerprint_submit: fingerprint_submit,
             _message_submit: message_submit,
             _message_search: search_subscription,
@@ -116,6 +123,9 @@ impl DirectView {
         self.archive = None;
         self.archive_busy = false;
         self.archive_notice = None;
+        self.notifications = None;
+        self.notification_check = false;
+        self.notification_check_queued = false;
         self.archive_key
             .update(cx, |field, cx| field.set_value("", window, cx));
         self.input
@@ -130,6 +140,148 @@ impl DirectView {
 }
 
 impl AuthView {
+    pub(in crate::auth_ui) fn check_dm_notifications(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.notification_session() else {
+            return;
+        };
+        if window.is_window_active() {
+            return;
+        }
+        let owner = session.username.clone();
+        let token = zeroize::Zeroizing::new(session.token.clone());
+        let direct = &mut self.social.direct;
+        if direct.notification_check {
+            direct.notification_check_queued = true;
+            return;
+        }
+        direct.notification_check = true;
+        let generation = self.social.generation;
+        let client = self.client.clone();
+        let task = self
+            .runtime
+            .spawn(async move { client.pending_dm_notifications(&owner, &token).await });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                if view.social.generation != generation {
+                    return;
+                }
+                let direct = &mut view.social.direct;
+                direct.notification_check = false;
+                let queued = std::mem::take(&mut direct.notification_check_queued);
+                if let Ok(Ok(ids)) = result
+                    && !ids.is_empty()
+                    && !window.is_window_active()
+                {
+                    if direct.notifications.is_none()
+                        && let Some((notifications, clicks)) = Notifications::new(window)
+                    {
+                        direct.notifications = Some(notifications);
+                        cx.spawn_in(window, async move |view, cx| {
+                            while let Ok(id) = clicks.recv().await {
+                                if view
+                                    .update_in(cx, |view, window, cx| {
+                                        if view.social.generation == generation {
+                                            view.open_dm_notification(id, window, cx);
+                                        }
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+                    }
+                    if let Some(notifications) = &mut direct.notifications {
+                        for id in ids {
+                            notifications.show(id);
+                        }
+                    }
+                }
+                if window.is_window_active() {
+                    view.refresh_direct(window, cx);
+                } else if queued {
+                    view.check_dm_notifications(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn notification_session(&self) -> Option<&Session> {
+        match &self.screen {
+            Screen::Friends(session)
+            | Screen::AccountSettings(session)
+            | Screen::Devices(session, _)
+            | Screen::FactorSettings(session)
+            | Screen::FactorOverview(session, _)
+            | Screen::FactorManage(session, _)
+            | Screen::FactorSetup(session, _)
+            | Screen::FactorBackupCodes(session, _) => Some(session),
+            _ => None,
+        }
+    }
+
+    fn open_dm_notification(&mut self, icon: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.notification_session().cloned() else {
+            return;
+        };
+        let Some(id) = self
+            .social
+            .direct
+            .notifications
+            .as_mut()
+            .and_then(|notices| notices.take(icon))
+        else {
+            return;
+        };
+        let generation = self.social.generation;
+        let client = self.client.clone();
+        let owner = session.username.clone();
+        let token = zeroize::Zeroizing::new(session.token.clone());
+        let task = self
+            .runtime
+            .spawn(async move { client.open_notified_dm(&owner, &token, id).await });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                if view.social.generation != generation || view.notification_session().is_none() {
+                    return;
+                }
+                window.activate_window();
+                if !matches!(view.screen, Screen::Friends(_)) {
+                    view.switch(Screen::Friends(session), window, cx);
+                }
+                view.select_social(Section::ChatRequests, window, cx);
+                let direct = &mut view.social.direct;
+                direct.archive = None;
+                direct.notice = None;
+                match result {
+                    Ok(Ok((request, snapshot))) => {
+                        direct.chat = Some(ChatPanel {
+                            request,
+                            snapshot: Some(snapshot),
+                            busy: false,
+                            refresh_queued: false,
+                            notice: None,
+                        });
+                    }
+                    _ => {
+                        direct.chat = None;
+                        direct.notice = Some("This chat is no longer available.");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn archive_action(&mut self, export: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Screen::Friends(session) = &self.screen else {
             return;

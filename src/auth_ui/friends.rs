@@ -4,6 +4,7 @@ use gpui_kit::base::Button;
 use gpui_kit::component::text::{MarkdownExtensions, TextView};
 mod community;
 mod direct;
+mod dm_notifications;
 mod groups;
 mod presence;
 mod privacy;

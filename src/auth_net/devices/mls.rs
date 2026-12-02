@@ -16,6 +16,7 @@ pub(crate) struct DirectChat {
     pub ready: bool,
     pub queued: bool,
     pub messages: Vec<DirectMessage>,
+    pub(crate) new_inbound: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -41,6 +42,59 @@ struct Pending {
 }
 
 impl Client {
+    pub(crate) async fn pending_dm_notifications(
+        &self,
+        owner: &str,
+        session: &str,
+    ) -> Result<Vec<[u8; 16]>> {
+        let store = self.device_store(owner)?;
+        let mut notifications = Vec::new();
+        for request in self.accepted_dms(session).await? {
+            if !store.base.join(dm_state_file(request.id)).is_file() {
+                continue;
+            }
+            if self
+                .sync_bound_direct_chat(owner, session, &request, None)
+                .await
+                .is_ok_and(|chat| chat.new_inbound)
+            {
+                notifications.push(request.id);
+            }
+        }
+        Ok(notifications)
+    }
+
+    pub(crate) async fn open_notified_dm(
+        &self,
+        owner: &str,
+        session: &str,
+        id: [u8; 16],
+    ) -> Result<(DirectRequest, DirectChat)> {
+        let request = self
+            .accepted_dms(session)
+            .await?
+            .into_iter()
+            .find(|request| request.id == id)
+            .context("This chat is no longer available")?;
+        let chat = self
+            .sync_bound_direct_chat(owner, session, &request, None)
+            .await?;
+        ensure!(chat.ready, "The chat's secure session is unavailable");
+        Ok((request, chat))
+    }
+
+    async fn accepted_dms(&self, session: &str) -> Result<Vec<DirectRequest>> {
+        let DirectResult::Directory { requests, .. } =
+            self.direct_request(session, DirectAction::List).await?
+        else {
+            bail!("The chat directory is unavailable");
+        };
+        Ok(requests
+            .into_iter()
+            .filter(|request| request.state == vox_protocol::direct::RequestState::Accepted)
+            .collect())
+    }
+
     pub(crate) async fn sync_direct_chat(
         &self,
         owner: &str,
@@ -48,7 +102,19 @@ impl Client {
         request: &DirectRequest,
         text: Option<String>,
     ) -> Result<DirectChat> {
-        let own = self.device_catalog(owner, session).await?;
+        self.register_device(owner, session).await?;
+        self.sync_bound_direct_chat(owner, session, request, text)
+            .await
+    }
+
+    async fn sync_bound_direct_chat(
+        &self,
+        owner: &str,
+        session: &str,
+        request: &DirectRequest,
+        text: Option<String>,
+    ) -> Result<DirectChat> {
+        let own = self.bound_device_catalog(owner, session).await?;
         ensure!(
             own.entries
                 .iter()
@@ -86,7 +152,7 @@ impl Client {
                 .any(|entry| entry.id == identity.id && entry.state == TrustState::Local),
             "The local key is absent from the device directory"
         );
-        let name = format!("dm-{}.dpapi", hex::encode(request.id));
+        let name = dm_state_file(request.id);
         fs::create_dir_all(&store.base)?;
         let lock = fs::File::options()
             .create(true)
@@ -101,6 +167,7 @@ impl Client {
             .map(|clear| postcard::from_bytes(&clear))
             .transpose()?
             .unwrap_or_default();
+        let previous_message_count = state.messages.len();
         let provider = OpenMlsRustCrypto::default();
         provider
             .storage()
@@ -260,6 +327,9 @@ impl Client {
         Ok(DirectChat {
             ready: group.is_some(),
             queued: state.pending.is_some(),
+            new_inbound: state.messages[previous_message_count..]
+                .iter()
+                .any(|message| !message.mine),
             messages: state.messages,
         })
     }
@@ -309,6 +379,10 @@ impl Client {
             Err(_) => Ok(()),
         }
     }
+}
+
+fn dm_state_file(id: [u8; 16]) -> String {
+    format!("dm-{}.dpapi", hex::encode(id))
 }
 
 impl ChatState {

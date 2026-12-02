@@ -77,10 +77,13 @@ impl AuthView {
                 };
                 if view
                     .update_in(cx, |view, window, cx| {
+                        view.check_dm_notifications(window, cx);
                         view.refresh_friends(window, cx);
                         view.refresh_community(window, cx);
                         view.refresh_community_badge(window, cx);
-                        view.refresh_direct(window, cx);
+                        if window.is_window_active() {
+                            view.refresh_direct(window, cx);
+                        }
                         view.refresh_groups(window, cx);
                     })
                     .is_err()
