@@ -634,7 +634,7 @@ async fn wss_communities_admit_once_and_recheck_channel_access() -> Result<()> {
         anyhow::bail!("community was not created")
     };
     assert_eq!(
-        owner.community(&owner_session, create).await?,
+        owner.community(&owner_session, create.clone()).await?,
         Reply::Opened(view.clone())
     );
     let community = view.membership.id;
@@ -690,6 +690,14 @@ async fn wss_communities_admit_once_and_recheck_channel_access() -> Result<()> {
         ),
         _ => anyhow::bail!("single-use invite must admit exactly one account"),
     };
+    let transfer = Action::TransferOwnership {
+        community,
+        username: name.into(),
+    };
+    assert_eq!(
+        owner.community(&owner_session, transfer.clone()).await?,
+        Reply::Rejected(CommunityError::RulesRequired)
+    );
     let post = Action::Post {
         channel: general,
         body: "Searchable text".into(),
@@ -905,6 +913,10 @@ async fn wss_communities_admit_once_and_recheck_channel_access() -> Result<()> {
     assert!(
         matches!(guest.community(session,Action::Inbox).await?, Reply::Inbox(entries) if entries.iter().any(|entry|entry.channel==staff))
     );
+    assert!(matches!(
+        guest.community(session, Action::Open { community }).await?,
+        Reply::Opened(view) if view.channels.iter().any(|channel| channel.id == staff)
+    ));
     owner
         .community(
             &owner_session,
@@ -931,6 +943,10 @@ async fn wss_communities_admit_once_and_recheck_channel_access() -> Result<()> {
     assert!(
         matches!(guest.community(session,Action::Inbox).await?, Reply::Inbox(entries) if entries.iter().all(|entry|entry.channel!=staff))
     );
+    assert!(matches!(
+        guest.community(session, Action::Open { community }).await?,
+        Reply::Opened(view) if view.channels.iter().all(|channel| channel.id != staff)
+    ));
     assert_eq!(
         guest
             .community(
@@ -983,6 +999,46 @@ async fn wss_communities_admit_once_and_recheck_channel_access() -> Result<()> {
             .await?,
         Reply::Rejected(CommunityError::Unavailable)
     );
+    let (a, b) = tokio::join!(
+        owner.community(&owner_session, transfer.clone()),
+        owner.community(&owner_session, transfer),
+    );
+    let denied = Reply::Rejected(CommunityError::Forbidden);
+    assert!(
+        matches!((a?, b?), (Reply::Updated, ref result) | (ref result, Reply::Updated) if *result == denied)
+    );
+    assert!(matches!(
+        owner.community(&owner_session, create).await?,
+        Reply::Opened(view) if view.membership.id == community && view.membership.role == Role::Moderator
+    ));
+    assert!(matches!(
+        guest.community(session, Action::Open { community }).await?,
+        Reply::Opened(view) if view.membership.role == Role::Owner
+    ));
+    assert_eq!(
+        owner
+            .community(
+                &owner_session,
+                Action::RemoveMember {
+                    community,
+                    username: name.into()
+                }
+            )
+            .await?,
+        denied
+    );
+    assert_eq!(
+        guest
+            .community(
+                session,
+                Action::TransferOwnership {
+                    community,
+                    username: "Owner".into()
+                }
+            )
+            .await?,
+        Reply::Updated
+    );
     assert_eq!(
         owner
             .community(
@@ -1005,6 +1061,10 @@ async fn wss_communities_admit_once_and_recheck_channel_access() -> Result<()> {
                 }
             )
             .await?,
+        Reply::Rejected(CommunityError::Unavailable)
+    );
+    assert_eq!(
+        guest.community(session, Action::Open { community }).await?,
         Reply::Rejected(CommunityError::Unavailable)
     );
     Ok(())

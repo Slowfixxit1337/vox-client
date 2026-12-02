@@ -18,12 +18,13 @@ struct State {
     problem: Option<&'static str>,
     busy: bool,
     management: bool,
-    searching: bool,
+    filter: Option<CommunityAction>,
     queued: bool,
     inbox: Option<Vec<InboxEntry>>,
-    inbox_channel: Option<ChannelId>,
+    opening_channel: Option<ChannelId>,
     confirm_delete: Option<(ChannelId, u64)>,
     confirm_member: Option<String>,
+    confirm_transfer: Option<String>,
     unread_channels: usize,
     refreshing_badge: bool,
     drafts: HashMap<ChannelId, String>,
@@ -61,7 +62,7 @@ impl Communities {
         Self {
             state: State::default(),
             name: cx.new(|cx| InputState::new(window, cx).placeholder("Name")),
-            invite: cx.new(|cx| InputState::new(window, cx).placeholder("Invite code")),
+            invite: cx.new(|cx| InputState::new(window, cx).placeholder("Invite or channel link")),
             draft,
             query: cx.new(|cx| InputState::new(window, cx).placeholder("Search this channel")),
             rules: cx.new(|cx| InputState::new(window, cx).placeholder("Community rules")),
@@ -108,7 +109,7 @@ fn switch_channel(
     }
     state.channel = channel;
     state.messages.clear();
-    state.searching = false;
+    state.filter = None;
     state.reply_to = None;
     state.editing = None;
     state.confirm_delete = None;
@@ -121,6 +122,21 @@ fn switch_channel(
 }
 
 impl AuthView {
+    fn open_linked_channel(
+        &mut self,
+        community: CommunityId,
+        channel: ChannelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = &mut self.social.community.state;
+        if state.busy {
+            return;
+        }
+        state.opening_channel = Some(channel);
+        self.community_command(CommunityAction::Open { community }, window, cx);
+    }
+
     pub(in crate::auth_ui) fn refresh_community_badge(
         &mut self,
         window: &mut Window,
@@ -216,8 +232,9 @@ impl AuthView {
                 match result {
                     Ok(Ok(result)) => view.community_result(action, result, window, cx),
                     _ => {
-                        view.social.community.state.problem =
-                            Some("Couldn't reach Communities. Try again.")
+                        let state = &mut view.social.community.state;
+                        state.opening_channel = None;
+                        state.problem = Some("Couldn't reach Communities. Try again.");
                     }
                 }
                 let state = &mut view.social.community.state;
@@ -254,6 +271,7 @@ impl AuthView {
                 {
                     switch_channel(state, &community.draft, None, window, cx);
                     state.management = false;
+                    state.confirm_transfer = None;
                     state.invites.clear();
                     state.reply_to = None;
                     state.editing = None;
@@ -265,17 +283,30 @@ impl AuthView {
                         .name
                         .update(cx, |value, cx| value.set_value("", window, cx));
                 }
-                if let Some(channel) = state.inbox_channel.take() {
-                    switch_channel(state, &community.draft, Some(channel), window, cx);
+                if let Some(channel) = state.opening_channel.take() {
+                    state.management = false;
+                    if view
+                        .channels
+                        .iter()
+                        .any(|entry| entry.id == channel && entry.kind == ChannelKind::Text)
+                    {
+                        switch_channel(state, &community.draft, Some(channel), window, cx);
+                        state.filter = None;
+                    } else {
+                        switch_channel(state, &community.draft, None, window, cx);
+                        state.problem = Some(community_error(CommunityError::Unavailable));
+                    }
+                }
+                if view.membership.role == Role::Member {
+                    state.management = false;
+                    state.invites.clear();
                 }
                 if let Some(channel) = state.channel {
                     if view.channels.iter().any(|entry| entry.id == channel) {
-                        if !state.searching {
-                            next = Some(CommunityAction::History {
-                                channel,
-                                before: None,
-                            });
-                        }
+                        next = Some(state.filter.clone().unwrap_or(CommunityAction::History {
+                            channel,
+                            before: None,
+                        }));
                     } else {
                         switch_channel(state, &community.draft, None, window, cx);
                     }
@@ -292,6 +323,12 @@ impl AuthView {
                 }
             }
             CommunityResult::Messages(mut messages) => {
+                if matches!(
+                    action,
+                    CommunityAction::Search { .. } | CommunityAction::Pinned { .. }
+                ) {
+                    state.filter = Some(action.clone());
+                }
                 if matches!(
                     action,
                     CommunityAction::History {
@@ -321,7 +358,7 @@ impl AuthView {
                         state.reply_to = None;
                         state.editing = None;
                         state.pending_post = None;
-                        state.searching = false;
+                        state.filter = None;
                         Some(CommunityAction::History {
                             channel,
                             before: None,
@@ -341,6 +378,10 @@ impl AuthView {
                         state.confirm_member = None;
                         Some(CommunityAction::Open { community })
                     }
+                    CommunityAction::TransferOwnership { community, .. } => {
+                        state.confirm_transfer = None;
+                        Some(CommunityAction::Open { community })
+                    }
                     CommunityAction::Leave { .. } => {
                         state.selected = None;
                         switch_channel(state, &community.draft, None, window, cx);
@@ -354,13 +395,22 @@ impl AuthView {
                 if matches!(action, CommunityAction::Open { .. })
                     && error == CommunityError::Unavailable
                 {
+                    if let Some(channel) = state.opening_channel.take()
+                        && let Some(entries) = &mut state.inbox
+                    {
+                        entries.retain(|entry| entry.channel != channel);
+                        state.unread_channels = entries.len();
+                    }
                     state.selected = None;
                     switch_channel(state, &community.draft, None, window, cx);
                     state.invites.clear();
                 }
                 if matches!(
                     action,
-                    CommunityAction::History { .. } | CommunityAction::Search { .. }
+                    CommunityAction::History { .. }
+                        | CommunityAction::Search { .. }
+                        | CommunityAction::Pinned { .. }
+                        | CommunityAction::Marks { .. }
                 ) && error == CommunityError::Unavailable
                 {
                     switch_channel(state, &community.draft, None, window, cx);
@@ -500,14 +550,20 @@ impl AuthView {
                 div()
                     .flex()
                     .gap(px(4.))
-                    .child(social_input(&community.invite, "Invite code"))
+                    .child(social_input(&community.invite, "Invite or channel link"))
                     .child(
-                        button("preview-invite", "Preview", state.busy).on_click(cx.listener(
-                            |view, _, window, cx| {
+                        button("open-community-link", "Open link", state.busy).on_click(
+                            cx.listener(|view, _, window, cx| {
                                 let value = view.social.community.invite.read(cx).value();
+                                if let Some((community, channel)) =
+                                    decode_channel_link(value.trim())
+                                {
+                                    view.open_linked_channel(community, channel, window, cx);
+                                    return;
+                                }
                                 let Some(code) = decode_invite(value.trim()) else {
                                     view.social.community.state.problem =
-                                        Some("Enter a valid invite code.");
+                                        Some("Enter a valid invite or channel link.");
                                     cx.notify();
                                     return;
                                 };
@@ -516,8 +572,8 @@ impl AuthView {
                                     window,
                                     cx,
                                 );
-                            },
-                        )),
+                            }),
+                        ),
                     ),
             )
             .children(state.invite_preview.as_ref().map(|(code, name)| {
@@ -605,12 +661,7 @@ impl AuthView {
                             .child(
                                 button(format!("inbox-{}", hex::encode(channel)), "Open", busy)
                                     .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.social.community.state.inbox_channel = Some(channel);
-                                        view.community_command(
-                                            CommunityAction::Open { community },
-                                            window,
-                                            cx,
-                                        );
+                                        view.open_linked_channel(community, channel, window, cx);
                                     })),
                             )
                     })),
@@ -657,7 +708,7 @@ impl AuthView {
                 )
             });
         let body = if let Some(channel) = state.channel {
-            self.community_chat(channel, account, view.rules_accepted, cx)
+            self.community_chat(id, channel, account, view.rules_accepted, cx)
         } else {
             div()
                 .id("channels")
@@ -849,6 +900,52 @@ impl AuthView {
                     )
             })
             .child(social_input(&community.target, "Member's @username"))
+            .when(view.membership.role == Role::Owner, |pane| {
+                pane.child(
+                    button("transfer-community", "Transfer ownership", state.busy).on_click(
+                        cx.listener(|view, _, _, cx| {
+                            let community = &mut view.social.community;
+                            let username = community.target.read(cx).value().trim().to_owned();
+                            if username.is_empty() {
+                                community.state.problem = Some("Enter the new owner's username.");
+                            } else {
+                                community.state.confirm_transfer = Some(username);
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .children(state.confirm_transfer.clone().map(|username| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(format!(
+                            "Make {username} the owner? Your role will become Moderator."
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(4.))
+                                .child(self.community_button(
+                                    "confirm-transfer-community",
+                                    "Confirm transfer",
+                                    CommunityAction::TransferOwnership {
+                                        community: id,
+                                        username,
+                                    },
+                                    cx,
+                                ))
+                                .child(
+                                    button("cancel-transfer-community", "Cancel", state.busy)
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.social.community.state.confirm_transfer = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                }))
+            })
             .child(
                 button("community-remove-member", "Remove member", state.busy).on_click(
                     cx.listener(|view, _, _, cx| {
@@ -966,6 +1063,7 @@ impl AuthView {
 
     fn community_chat(
         &self,
+        community_id: CommunityId,
         id: ChannelId,
         account: &str,
         can_post: bool,
@@ -996,13 +1094,21 @@ impl AuthView {
                             cx.notify();
                         }),
                     ))
+                    .child(
+                        button("copy-channel-link", "Copy link", state.busy).on_click(cx.listener(
+                            move |_, _, _, cx| {
+                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                    channel_link(community_id, id),
+                                ));
+                            },
+                        )),
+                    )
                     .child(social_input(&community.query, "Search this channel"))
                     .child(
                         button("search-community", "Find", state.busy).on_click(cx.listener(
                             move |view, _, window, cx| {
                                 let query =
                                     view.social.community.query.read(cx).value().to_string();
-                                view.social.community.state.searching = true;
                                 view.community_command(
                                     CommunityAction::Search { channel: id, query },
                                     window,
@@ -1012,11 +1118,11 @@ impl AuthView {
                         )),
                     ),
             )
-            .when(state.searching, |body| {
+            .when(state.filter.is_some(), |body| {
                 body.child(
                     button("exit-search-community", "Show history", state.busy).on_click(
                         cx.listener(move |view, _, window, cx| {
-                            view.social.community.state.searching = false;
+                            view.social.community.state.filter = None;
                             view.community_command(
                                 CommunityAction::History {
                                     channel: id,
@@ -1029,11 +1135,10 @@ impl AuthView {
                     ),
                 )
             })
-            .when(!state.searching, |pane| {
+            .when(state.filter.is_none(), |pane| {
                 pane.child(
                     button("community-pins", "Pinned messages", state.busy).on_click(cx.listener(
                         move |view, _, window, cx| {
-                            view.social.community.state.searching = true;
                             view.community_command(
                                 CommunityAction::Pinned { channel: id },
                                 window,
@@ -1052,17 +1157,20 @@ impl AuthView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .gap(px(7.))
-                    .when(state.messages.len() >= 32 && !state.searching, |list| {
-                        list.child(self.community_button(
-                            "older-community",
-                            "Load older",
-                            CommunityAction::History {
-                                channel: id,
-                                before: state.messages.first().map(|m| m.id),
-                            },
-                            cx,
-                        ))
-                    })
+                    .when(
+                        state.messages.len() >= 32 && state.filter.is_none(),
+                        |list| {
+                            list.child(self.community_button(
+                                "older-community",
+                                "Load older",
+                                CommunityAction::History {
+                                    channel: id,
+                                    before: state.messages.first().map(|m| m.id),
+                                },
+                                cx,
+                            ))
+                        },
+                    )
                     .children(
                         state
                             .messages
@@ -1080,7 +1188,7 @@ impl AuthView {
                 state
                     .messages
                     .last()
-                    .filter(|_| !state.searching)
+                    .filter(|_| state.filter.is_none())
                     .map(|message| {
                         self.community_button(
                             "mark-community-read",
@@ -1361,10 +1469,35 @@ fn operation_id() -> Option<[u8; 16]> {
 }
 
 fn decode_invite(value: &str) -> Option<InviteCode> {
-    hex::decode(value.strip_prefix("vox://invite/").unwrap_or(value))
-        .ok()?
-        .try_into()
-        .ok()
+    decode_id(value.strip_prefix("vox://invite/").unwrap_or(value))
+}
+
+fn channel_link(community: CommunityId, channel: ChannelId) -> String {
+    format!(
+        "vox://channel/{}/{}",
+        hex::encode(community),
+        hex::encode(channel)
+    )
+}
+
+fn decode_channel_link(value: &str) -> Option<(CommunityId, ChannelId)> {
+    let (community, channel) = value.strip_prefix("vox://channel/")?.split_once('/')?;
+    Some((decode_id(community)?, decode_id(channel)?))
+}
+
+fn decode_id(value: &str) -> Option<[u8; 16]> {
+    let mut id = [0; 16];
+    hex::decode_to_slice(value, &mut id).ok()?;
+    Some(id)
+}
+
+#[test]
+fn channel_links_require_both_ids_and_do_not_parse_as_invites() {
+    let link = channel_link([0xa1; 16], [0xb2; 16]);
+    assert_eq!(decode_channel_link(&link), Some(([0xa1; 16], [0xb2; 16])));
+    assert_eq!(decode_invite(&link), None);
+    assert_eq!(decode_channel_link(&format!("{link}/extra")), None);
+    assert_eq!(decode_channel_link("vox://channel/ab/cd"), None);
 }
 
 fn community_error(error: CommunityError) -> &'static str {
