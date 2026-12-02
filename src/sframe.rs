@@ -225,6 +225,54 @@ impl VoiceEpoch {
     }
 }
 
+#[cfg(all(windows, feature = "webrtc"))]
+pub struct VoiceFrameProtection(std::sync::Arc<std::sync::Mutex<VoiceEpoch>>);
+
+#[cfg(all(windows, feature = "webrtc"))]
+impl VoiceFrameProtection {
+    pub fn new(epoch: VoiceEpoch) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(epoch)))
+    }
+
+    /// Call before setting the local description or enabling the audio track.
+    pub fn protect_sender(&self, sender: &libwebrtc::rtp_sender::RtpSender) -> Result<()> {
+        let epoch = self.0.clone();
+        ensure!(
+            libwebrtc::native::frame_cryptor::install_audio_sender_transform(
+                sender,
+                move |frame| { epoch.lock().ok()?.sender.seal(b"", frame).ok() }
+            ),
+            "Could not install the SFrame audio sender"
+        );
+        Ok(())
+    }
+
+    /// Call before applying the remote description. Invalid and unrecognized
+    /// payloads never reach the native decoder.
+    pub fn protect_receiver(&self, receiver: &libwebrtc::rtp_receiver::RtpReceiver) -> Result<()> {
+        let epoch = self.0.clone();
+        ensure!(
+            libwebrtc::native::frame_cryptor::install_audio_receiver_transform(
+                receiver,
+                move |frame| {
+                    let (config, mut rest) = frame.split_first()?;
+                    let kid = take_field(config >> 4, &mut rest).ok()?;
+                    let leaf = u32::try_from(kid >> 16).ok()?;
+                    epoch
+                        .lock()
+                        .ok()?
+                        .receivers
+                        .get_mut(&leaf)?
+                        .open(b"", frame)
+                        .ok()
+                }
+            ),
+            "Could not install the SFrame audio receiver"
+        );
+        Ok(())
+    }
+}
+
 struct Key {
     cipher: LessSafeKey,
     salt: Zeroizing<[u8; 12]>,

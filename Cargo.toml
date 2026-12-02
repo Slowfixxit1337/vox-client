@@ -1,6 +1,10 @@
 [workspace]
 resolver = "3"
 
+[patch.crates-io]
+libwebrtc = { path = "vendor/libwebrtc-0.4.2" }
+webrtc-sys = { path = "vendor/webrtc-sys-0.3.55" }
+
 [package]
 name = "vox-client"
 version = "0.1.0"
