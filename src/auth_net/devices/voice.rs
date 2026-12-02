@@ -33,6 +33,12 @@ pub(crate) enum VoiceStatus {
     Reconnecting,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum VoiceTarget {
+    Channel([u8; 16]),
+    Call([u8; 16]),
+}
+
 struct NativePeer(PeerConnection);
 impl Drop for NativePeer {
     fn drop(&mut self) {
@@ -67,7 +73,7 @@ impl Client {
         &self,
         owner: &str,
         session: &str,
-        channel: [u8; 16],
+        target: VoiceTarget,
         status: watch::Sender<VoiceStatus>,
         muted: watch::Receiver<bool>,
     ) -> Result<()> {
@@ -83,7 +89,7 @@ impl Client {
                 .voice_connection(
                     &identity,
                     session,
-                    channel,
+                    target,
                     &verified,
                     &status,
                     &muted,
@@ -149,7 +155,7 @@ impl Client {
         &self,
         identity: &Identity,
         session: &str,
-        channel: [u8; 16],
+        target: VoiceTarget,
         verified: &BTreeMap<DeviceId, [u8; 32]>,
         status: &watch::Sender<VoiceStatus>,
         muted: &watch::Receiver<bool>,
@@ -166,9 +172,13 @@ impl Client {
         )
         .await??;
         let mut signaling = Signaling { socket, next: 2 };
+        let (channel, room_id) = match target {
+            VoiceTarget::Channel(id) => (id, hex::encode(id)),
+            VoiceTarget::Call(id) => (id, format!("call:{}", hex::encode(id))),
+        };
         let room: RoomJoined = signaling
             .request(&JoinRoom {
-                room: hex::encode(channel),
+                room: room_id,
                 device: hex::encode(identity.id),
                 credential: session.into(),
             })

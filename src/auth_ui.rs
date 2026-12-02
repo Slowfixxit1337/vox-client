@@ -345,6 +345,8 @@ impl AuthView {
                             cx.notify();
                         }
                         view.refresh_friends_if_due(window, cx);
+                        #[cfg(feature = "webrtc")]
+                        view.refresh_calls(false, window, cx);
                     })
                     .is_err()
                 {

@@ -22,7 +22,8 @@ mod mls;
 #[tokio::test]
 #[ignore = "requires Windows audio endpoints, VOX_TEST_EVENTS_API, VOX_TEST_EVENTS_TLS and a local SFU binary"]
 async fn wss_product_voice_three_devices_rotate_after_revocation() -> Result<()> {
-    use crate::auth_net::VoiceStatus;
+    use crate::auth_net::{VoiceStatus, VoiceTarget};
+    use vox_protocol::calls::{CallAction, CallPhase, CallResult};
     use vox_protocol::community::{ChannelKind, CommunityAction, CommunityResult};
     use vox_protocol::direct::{Decision, DirectAction, DirectResult, DmPolicy};
 
@@ -161,6 +162,8 @@ async fn wss_product_voice_three_devices_rotate_after_revocation() -> Result<()>
     else {
         anyhow::bail!("missing administrator session")
     };
+    let (a, a_name, a_token, _) = peers[1].clone();
+    let (b, b_name, b_token, _) = peers[2].clone();
     let mut tasks = tokio::task::JoinSet::new();
     let mut updates = Vec::new();
     for (client, name, token, _) in peers {
@@ -170,7 +173,9 @@ async fn wss_product_voice_three_devices_rotate_after_revocation() -> Result<()>
             let (_mute, muted) = watch::channel(true);
             (
                 name,
-                client.run_voice(name, &token, channel, status, muted).await,
+                client
+                    .run_voice(name, &token, VoiceTarget::Channel(channel), status, muted)
+                    .await,
             )
         });
     }
@@ -219,6 +224,128 @@ async fn wss_product_voice_three_devices_rotate_after_revocation() -> Result<()>
     })
     .await
     .context("Remaining Windows peers did not reconnect with a fresh MLS group")??;
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    let call_id = [88; 16];
+    let ring = CallAction::Ring {
+        peer: b_name.into(),
+        operation: call_id,
+    };
+    assert!(matches!(
+        a.call(Operation::Call {
+            session: a_token.clone(),
+            action: ring.clone()
+        })
+        .await?,
+        Outcome::Rejected {
+            code: vox_protocol::auth::AuthError::Unavailable,
+            ..
+        }
+    ));
+    let SocialResult::Updated(friend) = a
+        .social(
+            &a_token,
+            SocialAction::Send {
+                username: b_name.into(),
+                client_op_id: [77; 16],
+            },
+        )
+        .await?
+    else {
+        anyhow::bail!("missing friend request")
+    };
+    assert!(matches!(
+        b.social(
+            &b_token,
+            SocialAction::Resolve {
+                request_id: friend.request_id,
+                action: Resolution::Accept,
+            }
+        )
+        .await?,
+        SocialResult::Updated(Contact {
+            relationship: Relationship::Friend,
+            ..
+        })
+    ));
+    assert!(matches!(
+        a.call(Operation::Call {
+            session: a_token.clone(),
+            action: ring
+        })
+        .await?,
+        Outcome::Call(CallResult::Updated)
+    ));
+    let Outcome::Call(CallResult::Calls(calls)) = b
+        .call(Operation::Call {
+            session: b_token.clone(),
+            action: CallAction::List,
+        })
+        .await?
+    else {
+        anyhow::bail!("missing incoming call")
+    };
+    assert!(
+        matches!(calls.as_slice(), [call] if call.incoming && call.id == call_id && call.phase == CallPhase::Ringing)
+    );
+    let (status, _notice) = watch::channel(VoiceStatus::Connecting);
+    let (_mute, muted) = watch::channel(true);
+    assert!(
+        a.run_voice(a_name, &a_token, VoiceTarget::Call(call_id), status, muted)
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        b.call(Operation::Call {
+            session: b_token.clone(),
+            action: CallAction::Answer {
+                id: call_id,
+                accept: true
+            },
+        })
+        .await?,
+        Outcome::Call(CallResult::Updated)
+    ));
+    updates.clear();
+    for (client, name, token) in [(a.clone(), a_name, a_token.clone()), (b, b_name, b_token)] {
+        let (status, update) = watch::channel(VoiceStatus::Connecting);
+        updates.push(update);
+        tasks.spawn(async move {
+            let (_mute, muted) = watch::channel(true);
+            (
+                name,
+                client
+                    .run_voice(name, &token, VoiceTarget::Call(call_id), status, muted)
+                    .await,
+            )
+        });
+    }
+    timeout(Duration::from_secs(18), async {
+        loop {
+            if connected(&updates).is_some() { return Ok::<_, anyhow::Error>(()); }
+            tokio::select! {
+                reply = tasks.join_next() => anyhow::bail!("personal call ended before connecting: {reply:?}"),
+                _ = sleep(Duration::from_millis(50)) => {}
+            }
+        }
+    }).await.context("Personal call did not establish encrypted media")??;
+    assert!(matches!(
+        a.call(Operation::Call {
+            session: a_token,
+            action: CallAction::End { id: call_id }
+        })
+        .await?,
+        Outcome::Call(CallResult::Updated)
+    ));
+    for _ in 0..2 {
+        let (_, ended) = timeout(Duration::from_secs(12), tasks.join_next())
+            .await?
+            .context("missing call task")??;
+        assert!(
+            ended.is_err(),
+            "Ended call must no longer admit this device"
+        );
+    }
     Ok(())
 }
 

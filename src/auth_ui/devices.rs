@@ -77,6 +77,8 @@ impl AuthView {
                 };
                 if view
                     .update_in(cx, |view, window, cx| {
+                        #[cfg(feature = "webrtc")]
+                        view.refresh_calls(true, window, cx);
                         view.check_dm_notifications(window, cx);
                         view.refresh_friends(window, cx);
                         view.refresh_community(window, cx);

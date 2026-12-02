@@ -1029,6 +1029,23 @@ impl AuthView {
                         ),
                     )
                     .child(div().flex_1().child(format!("@{}", chat.request.username)))
+                    .children({
+                        #[cfg(feature = "webrtc")]
+                        {
+                            let peer = chat.request.username.clone();
+                            Some(
+                                button("secure-chat-call", "Call", !ready || chat.busy).on_click(
+                                    cx.listener(move |view, _, window, cx| {
+                                        view.ring_peer(peer.clone(), window, cx);
+                                    }),
+                                ),
+                            )
+                        }
+                        #[cfg(not(feature = "webrtc"))]
+                        {
+                            None::<gpui_kit::base::Button>
+                        }
+                    })
                     .child(
                         button("secure-chat-refresh", "Refresh", chat.busy).on_click(cx.listener(
                             |view, _, window, cx| view.sync_secure_chat(false, window, cx),

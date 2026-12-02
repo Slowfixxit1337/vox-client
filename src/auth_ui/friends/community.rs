@@ -49,6 +49,7 @@ pub(super) struct Communities {
 
 #[cfg(feature = "webrtc")]
 struct VoiceUi {
+    room: [u8; 16],
     name: String,
     status: crate::auth_net::VoiceStatus,
     abort: tokio::task::AbortHandle,
@@ -152,19 +153,24 @@ fn switch_channel(
 
 impl AuthView {
     #[cfg(feature = "webrtc")]
-    fn join_community_voice(
+    pub(super) fn join_community_voice(
         &mut self,
         channel: ChannelId,
         name: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::auth_net::VoiceStatus;
+        use crate::auth_net::{VoiceStatus, VoiceTarget};
         let Screen::Friends(session) = &self.screen else {
             return;
         };
         let owner = session.username.clone();
         let token = zeroize::Zeroizing::new(session.token.clone());
+        let target = if self.social.calls.active == Some(channel) {
+            VoiceTarget::Call(channel)
+        } else {
+            VoiceTarget::Channel(channel)
+        };
         let community = &mut self.social.community;
         community.voice = None;
         community.state.problem = None;
@@ -175,10 +181,11 @@ impl AuthView {
         let (muted, mute_updates) = tokio::sync::watch::channel(false);
         let mut task = self.runtime.spawn(async move {
             client
-                .run_voice(&owner, &token, channel, status, mute_updates)
+                .run_voice(&owner, &token, target, status, mute_updates)
                 .await
         });
         community.voice = Some(VoiceUi {
+            room: channel,
             name,
             status: VoiceStatus::Connecting,
             abort: task.abort_handle(),
@@ -217,11 +224,27 @@ impl AuthView {
         cx.notify();
     }
 
-    fn community_voice_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    #[cfg(feature = "webrtc")]
+    pub(super) fn stop_voice_room(&mut self, room: [u8; 16], cx: &mut Context<Self>) {
+        let community = &mut self.social.community;
+        if community
+            .voice
+            .as_ref()
+            .is_some_and(|voice| voice.room == room)
+        {
+            community.voice_revision += 1;
+            community.voice = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn community_voice_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         #[cfg(feature = "webrtc")]
         {
             use crate::auth_net::VoiceStatus;
             let voice = self.social.community.voice.as_ref()?;
+            let room = voice.room;
+            let direct = self.social.calls.active == Some(room);
             let status = match voice.status {
                 VoiceStatus::Connecting => "Connecting",
                 VoiceStatus::WaitingForKeys => "Securing audio",
@@ -253,14 +276,23 @@ impl AuthView {
                         })),
                     )
                     .child(
-                        button("leave-community-voice", "Leave voice", false).on_click(
-                            cx.listener(|view, _, _, cx| {
-                                let community = &mut view.social.community;
-                                community.voice_revision += 1;
-                                community.voice = None;
-                                cx.notify();
-                            }),
-                        ),
+                        button(
+                            "leave-community-voice",
+                            if direct { "End call" } else { "Leave voice" },
+                            direct && self.social.calls.busy,
+                        )
+                        .on_click(cx.listener(
+                            move |view, _, window, cx| {
+                                view.stop_voice_room(room, cx);
+                                if direct {
+                                    view.call_action(
+                                        vox_protocol::calls::CallAction::End { id: room },
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            },
+                        )),
                     )
                     .into_any_element(),
             )
@@ -675,7 +707,6 @@ impl AuthView {
             .flex_1()
             .min_h_0()
             .gap(px(6.))
-            .children(self.community_voice_panel(cx))
             .children(
                 state
                     .problem

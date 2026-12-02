@@ -2,6 +2,8 @@ use super::*;
 use crate::auth_net::Attachment;
 use gpui_kit::base::Button;
 use gpui_kit::component::text::{MarkdownExtensions, TextView};
+#[cfg(feature = "webrtc")]
+mod calls;
 mod community;
 mod direct;
 mod dm_notifications;
@@ -32,6 +34,11 @@ fn chat_markdown(id: (&'static str, usize), text: &str) -> TextView {
 }
 
 impl AuthView {
+    #[cfg(not(feature = "webrtc"))]
+    fn call_panel(&self, _: &mut Context<Self>) -> Option<AnyElement> {
+        None
+    }
+
     fn chat_message(
         &self,
         index: usize,
@@ -246,6 +253,8 @@ pub(super) struct SocialView {
     community: community::Communities,
     direct: direct::DirectView,
     groups: groups::GroupPanel,
+    #[cfg(feature = "webrtc")]
+    calls: calls::Calls,
 }
 
 impl SocialView {
@@ -264,6 +273,8 @@ impl SocialView {
             community: community::Communities::new(window, cx),
             direct: direct::DirectView::new(window, cx),
             groups: groups::GroupPanel::new(window, cx),
+            #[cfg(feature = "webrtc")]
+            calls: calls::Calls::default(),
         }
     }
 
@@ -279,6 +290,10 @@ impl SocialView {
         self.community.reset(window, cx);
         self.direct.reset(window, cx);
         self.groups.reset(window, cx);
+        #[cfg(feature = "webrtc")]
+        {
+            self.calls = calls::Calls::default();
+        }
         self.search
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.target
@@ -760,6 +775,8 @@ impl AuthView {
                                                 div().text_color(rgb(TEXT)).child(notice)
                                             }),
                                     )
+                                    .children(self.community_voice_panel(cx))
+                                    .children(self.call_panel(cx))
                                     .child(body),
                             )
                             .when(wide && social_page, |main| {
