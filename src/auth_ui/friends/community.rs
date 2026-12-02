@@ -27,6 +27,7 @@ struct State {
     confirm_transfer: Option<String>,
     unread_channels: usize,
     refreshing_badge: bool,
+    badge_queued: bool,
     drafts: HashMap<ChannelId, String>,
     marks: Option<MessageMarks>,
 }
@@ -146,7 +147,11 @@ impl AuthView {
             return;
         };
         let state = &mut self.social.community.state;
-        if state.refreshing_badge || state.inbox.is_some() {
+        if state.inbox.is_some() {
+            return;
+        }
+        if state.refreshing_badge {
+            state.badge_queued = true;
             return;
         }
         state.refreshing_badge = true;
@@ -158,12 +163,20 @@ impl AuthView {
             .spawn(async move { client.community(&token, CommunityAction::Inbox).await });
         cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
-            let _ = view.update_in(cx, |view, _, cx| {
+            let _ = view.update_in(cx, |view, window, cx| {
                 if generation != view.social.generation {
                     return;
                 }
                 let state = &mut view.social.community.state;
                 state.refreshing_badge = false;
+                let queued = std::mem::take(&mut state.badge_queued);
+                if state.inbox.is_some() {
+                    return;
+                }
+                if queued {
+                    view.refresh_community_badge(window, cx);
+                    return;
+                }
                 state.unread_channels = match result {
                     Ok(Ok(CommunityResult::Inbox(entries))) => entries.len(),
                     _ => 0,

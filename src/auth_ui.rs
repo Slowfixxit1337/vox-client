@@ -1,14 +1,16 @@
 use crate::auth_net::Client;
-use gpui_kit::base::{OtpEvent, OtpInput as BaseOtpInput, OtpState};
+use gpui_kit::base::{Button, OtpEvent, OtpInput as BaseOtpInput, OtpState};
 use gpui_kit::component::{
-    Disableable, Theme,
-    button::{Button, ButtonVariants},
+    Theme,
     input::{Input, InputContentType, InputEvent, InputState},
 };
 use gpui_kit::{
-    AnyElement, Context, Entity, Focusable, FontWeight, SharedString, Subscription,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size, svg,
+    AnyElement, App, ClickEvent, Context, Div, Entity, Focusable, FontWeight, Hsla, SharedString,
+    Subscription, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowOptions, div, linear_color_stop, linear_gradient, prelude::*, px, rgb,
+    size, svg,
 };
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     borrow::Cow,
     time::{Duration, Instant},
@@ -19,9 +21,18 @@ use vox_protocol::auth::{AuthError, Operation, Outcome, TwoFactorAction};
 mod devices;
 mod friends;
 mod two_factor;
+use windows::Win32::{
+    Foundation::{HWND, POINT, RECT},
+    Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DwmSetWindowAttribute},
+    Graphics::Gdi::{ClientToScreen, CreatePolygonRgn, DeleteObject, SetWindowRgn, WINDING},
+    UI::WindowsAndMessaging::{GetClientRect, GetWindowRect},
+};
+
 const BACKGROUND: u32 = 0x020617;
+const CARD: &[u8] = include_bytes!("../assets/auth/card.svg");
 const FIELD: u32 = 0x0f172a;
 const BORDER: u32 = 0x1e293b;
+const BORDER_TOP: u32 = 0x334155;
 const TEXT: u32 = 0xe2e8f0;
 const MUTED: u32 = 0xcbd5e1;
 const AMBER: u32 = 0xf59e0b;
@@ -46,15 +57,12 @@ pub fn show(client: Client) {
             ))]);
         Theme::update(cx, |theme| {
             theme.font_family = "Inter".into();
-            theme.background = rgb(BACKGROUND).into();
+            theme.background = Hsla::transparent_black();
             theme.foreground = rgb(TEXT).into();
             theme.muted_foreground = rgb(MUTED).into();
             theme.input = rgb(BORDER).into();
             theme.ring = rgb(AMBER).into();
             theme.caret = rgb(AMBER).into();
-            theme.button_primary = rgb(PRIMARY).into();
-            theme.button_primary_hover = rgb(AMBER).into();
-            theme.button_primary_active = rgb(PRIMARY).into();
             theme.shadow = false;
         });
         cx.on_window_closed(|cx, _| {
@@ -67,18 +75,85 @@ pub fn show(client: Client) {
             window_bounds: Some(WindowBounds::centered(None, size(px(480.), px(540.)), cx)),
             titlebar: Some(TitlebarOptions {
                 title: Some("Vox".into()),
+                appears_transparent: true,
                 ..Default::default()
             }),
+            window_background: WindowBackgroundAppearance::Transparent,
             is_resizable: false,
             ..Default::default()
         };
         if let Err(error) = gpui_kit::open_window(options, cx, |window, cx| {
+            if let Ok(RawWindowHandle::Win32(handle)) =
+                HasWindowHandle::window_handle(window).map(|handle| handle.as_raw())
+            {
+                // Windows 11 otherwise outlines the transparent corners of the card.
+                let color = DWMWA_COLOR_NONE;
+                unsafe {
+                    let _ = DwmSetWindowAttribute(
+                        HWND(handle.hwnd.get() as _),
+                        DWMWA_BORDER_COLOR,
+                        (&raw const color).cast(),
+                        size_of_val(&color) as u32,
+                    );
+                }
+            }
             cx.new(|cx| AuthView::new(client, handle, window, cx))
         }) {
             eprintln!("Could not open the Vox account window: {error}");
             cx.quit();
         }
     });
+}
+
+// Clip the native backdrop and pointer hit area to the same continuous corners
+// as card.svg. GPUI paints the antialiased edge inside this physical-pixel region.
+fn clip_card(window: &Window) {
+    let Ok(RawWindowHandle::Win32(handle)) =
+        HasWindowHandle::window_handle(window).map(|handle| handle.as_raw())
+    else {
+        return;
+    };
+    let hwnd = HWND(handle.hwnd.get() as _);
+    let mut client = RECT::default();
+    let mut frame = RECT::default();
+    let mut origin = POINT::default();
+    unsafe {
+        if GetClientRect(hwnd, &mut client).is_err()
+            || GetWindowRect(hwnd, &mut frame).is_err()
+            || !ClientToScreen(hwnd, &mut origin).as_bool()
+        {
+            return;
+        }
+    }
+    if client.right <= 0 || client.bottom <= 0 {
+        return;
+    }
+    let mut points = Vec::new();
+    let radius = 36. * window.scale_factor();
+    for corner in 0..4 {
+        for step in 0..=24 {
+            let t = step as f32 / 24.;
+            let a = (radius * t.powi(3)).floor() as i32;
+            let b = (radius * (1. - t).powi(3)).floor() as i32;
+            let (x, y) = match corner {
+                0 => (b, a),
+                1 => (a, client.bottom - b),
+                2 => (client.right - b, client.bottom - a),
+                _ => (client.right - a, b),
+            };
+            points.push(POINT {
+                x: x + origin.x - frame.left,
+                y: y + origin.y - frame.top,
+            });
+        }
+    }
+    unsafe {
+        let region = CreatePolygonRgn(&points, WINDING);
+        // A successful SetWindowRgn transfers ownership to Windows.
+        if !region.is_invalid() && SetWindowRgn(hwnd, Some(region), true) == 0 {
+            let _ = DeleteObject(region.into());
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -193,14 +268,26 @@ impl AuthView {
         let device_fingerprint = cx
             .new(|cx| InputState::new(window, cx).placeholder("Fingerprint from the other device"));
         let otp = cx.new(|cx| OtpState::new(6, window, cx));
+        clip_card(window);
+        let mut shape_size = (window.viewport_size(), window.scale_factor());
         let subscriptions = vec![
             cx.subscribe_in(&social.target, window, |view, _, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     view.send_friend_request(window, cx);
                 }
+                cx.notify();
             }),
             cx.subscribe_in(&social.search, window, |_, _, _: &InputEvent, _, cx| {
                 cx.notify()
+            }),
+            cx.observe_window_bounds(window, move |view, window, _| {
+                let size = (window.viewport_size(), window.scale_factor());
+                if size != shape_size {
+                    shape_size = size;
+                    if !matches!(view.screen, Screen::Friends(_)) {
+                        clip_card(window);
+                    }
+                }
             }),
             cx.subscribe_in(&password, window, |view, _, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. })
@@ -308,12 +395,19 @@ impl AuthView {
     }
 
     fn switch(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        let was_friends = matches!(self.screen, Screen::Friends(_));
+        let show_friends = matches!(screen, Screen::Friends(_));
         if matches!(screen, Screen::SignIn) {
             self.device_subscription = None;
             self.live_devices = None;
             self.social.reset(window, cx);
         }
         self.screen = screen;
+        if was_friends != show_friends {
+            window.defer(cx, move |window, _| {
+                friends::place_window(window, show_friends)
+            });
+        }
         self.status = None;
         self.password
             .update(cx, |password, cx| password.set_value("", window, cx));
@@ -910,6 +1004,7 @@ impl AuthView {
                     div().flex().justify_end().mt(px(12.)).child(
                         link("forgot-password", "Forgot password?", self.busy)
                             .text_color(rgb(MUTED))
+                            .font_weight(FontWeight::NORMAL)
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.switch(Screen::RequestPasswordReset, window, cx);
                             })),
@@ -920,14 +1015,12 @@ impl AuthView {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(
-                primary(
-                    "submit-form",
-                    if registration { "Register" } else { "Sign in" },
-                    self.busy,
-                )
-                .on_click(cx.listener(|view, _, window, cx| view.submit(window, cx))),
-            )
+            .child(primary(
+                "submit-form",
+                if registration { "Register" } else { "Sign in" },
+                self.busy,
+                cx.listener(|view, _, window, cx| view.submit(window, cx)),
+            ))
             .child(
                 div()
                     .flex()
@@ -935,6 +1028,9 @@ impl AuthView {
                     .justify_center()
                     .gap(px(4.))
                     .text_size(px(14.))
+                    .line_height(px(17.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0xffffff))
                     .child(if registration {
                         "Have account?"
                     } else {
@@ -1011,18 +1107,16 @@ impl AuthView {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(
-                primary(
-                    "password-recovery-action",
-                    if has_link {
-                        "Reset password"
-                    } else {
-                        "Send reset link"
-                    },
-                    self.busy,
-                )
-                .on_click(cx.listener(|view, _, window, cx| view.submit(window, cx))),
-            )
+            .child(primary(
+                "password-recovery-action",
+                if has_link {
+                    "Reset password"
+                } else {
+                    "Send reset link"
+                },
+                self.busy,
+                cx.listener(|view, _, window, cx| view.submit(window, cx)),
+            ))
             .child(
                 div()
                     .flex()
@@ -1107,24 +1201,27 @@ impl AuthView {
             .children((0..6).map(|position| {
                 let digit = digits.chars().nth(position);
                 let active = focused && position == cursor;
-                let border = if let Some(opacity) = pulse {
-                    gpui_kit::Hsla::from(rgb(BORDER))
-                        .blend(gpui_kit::Hsla::from(rgb(AMBER)).opacity(opacity))
-                } else {
-                    rgb(if active { AMBER } else { BORDER }).into()
-                };
-                div()
-                    .size(px(48.))
-                    .flex()
-                    .justify_center()
-                    .items_center()
-                    .bg(rgb(FIELD))
-                    .border_1()
-                    .border_color(border)
-                    .rounded(px(12.))
-                    .text_size(px(20.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .children(digit.map(|digit| digit.to_string()))
+                let highlight = pulse.unwrap_or(if active { 1. } else { 0. });
+                let tint = Hsla::from(rgb(AMBER)).opacity(highlight);
+                frame(
+                    Hsla::from(rgb(BORDER_TOP)).blend(tint),
+                    Hsla::from(rgb(BORDER)).blend(tint),
+                )
+                .size(px(48.))
+                .child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .justify_center()
+                        .items_center()
+                        .bg(rgb(FIELD))
+                        .rounded(px(11.))
+                        .text_size(px(32.))
+                        .line_height(px(39.))
+                        .text_color(rgb(MUTED))
+                        .font_weight(FontWeight::MEDIUM)
+                        .children(digit.map(|digit| digit.to_string())),
+                )
             }));
         let focus_otp = self.otp.clone();
         let body =
@@ -1133,6 +1230,8 @@ impl AuthView {
                 .w(px(348.))
                 .flex()
                 .flex_col()
+                .font_weight(FontWeight::MEDIUM)
+                .line_height(px(19.))
                 .gap(px(12.))
                 .child(
                     div()
@@ -1179,16 +1278,21 @@ impl AuthView {
             .flex_col()
             .items_center()
             .gap(px(12.))
-            .child(
-                primary("confirm-email", "Continue", self.busy || !confirmed)
-                    .on_click(cx.listener(|view, _, window, cx| view.submit(window, cx))),
-            )
+            .child(primary(
+                "confirm-email",
+                "Continue",
+                self.busy || !confirmed,
+                cx.listener(|view, _, window, cx| view.submit(window, cx)),
+            ))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(4.))
                     .text_size(px(14.))
+                    .line_height(px(17.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0xffffff))
                     .child("Wrong account?")
                     .child(
                         link("cancel-confirmation", "Cancel", self.busy)
@@ -1236,10 +1340,12 @@ impl AuthView {
             .flex_col()
             .gap(px(8.))
             .items_center()
-            .child(
-                primary("change-password", "Change password", self.busy)
-                    .on_click(cx.listener(|view, _, window, cx| view.submit(window, cx))),
-            )
+            .child(primary(
+                "change-password",
+                "Change password",
+                self.busy,
+                cx.listener(|view, _, window, cx| view.submit(window, cx)),
+            ))
             .child(
                 link("open-two-factor", "Two-factor authentication", self.busy).on_click(
                     cx.listener(|view, _, window, cx| {
@@ -1295,12 +1401,29 @@ impl AuthView {
         subtitle: Option<SharedString>,
     ) -> AnyElement {
         div()
+            .relative()
             .flex()
             .justify_center()
             .size_full()
-            .bg(rgb(BACKGROUND))
+            .child(
+                svg()
+                    .data(CARD)
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .text_color(rgb(BACKGROUND)),
+            )
             .text_color(rgb(TEXT))
             .font_family("Inter")
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w_full()
+                    .h(px(64.))
+                    .window_control_area(WindowControlArea::Drag),
+            )
             .child(
                 div()
                     .w(px(384.))
@@ -1314,6 +1437,7 @@ impl AuthView {
                             .flex()
                             .flex_col()
                             .items_center()
+                            .window_control_area(WindowControlArea::Drag)
                             .child(icon(logo, 50., AMBER))
                             .child(
                                 div()
@@ -1328,6 +1452,7 @@ impl AuthView {
                                     .mt(px(8.))
                                     .text_size(px(16.))
                                     .line_height(px(19.))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(MUTED))
                                     .child(text)
                             })),
@@ -1375,6 +1500,14 @@ fn icon(bytes: &'static [u8], width: f32, color: u32) -> impl IntoElement {
     svg().data(bytes).size(px(width)).text_color(rgb(color))
 }
 
+fn frame(top: Hsla, bottom: Hsla) -> Div {
+    div().rounded(px(12.)).p(px(1.)).bg(linear_gradient(
+        180.,
+        linear_color_stop(top, 0.),
+        linear_color_stop(bottom, 1.),
+    ))
+}
+
 fn field(
     state: &Entity<InputState>,
     label: &'static str,
@@ -1382,13 +1515,9 @@ fn field(
     bytes: &'static [u8],
     disabled: bool,
 ) -> impl IntoElement {
-    div()
+    frame(rgb(BORDER_TOP).into(), rgb(BORDER).into())
         .h(px(48.))
         .w_full()
-        .bg(rgb(FIELD))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .rounded(px(12.))
         .child(
             Input::new(state)
                 .appearance(false)
@@ -1397,33 +1526,65 @@ fn field(
                 .content_type(content_type)
                 .prefix(icon(bytes, 24., MUTED))
                 .disabled(disabled)
-                .h_full()
-                .w_full(),
+                .bg(rgb(FIELD))
+                .rounded(px(11.))
+                .px(px(16.))
+                .py_0()
+                .gap(px(12.))
+                .text_size(px(16.))
+                .line_height(px(20.))
+                .font_weight(FontWeight::MEDIUM)
+                // Input::h and h_full only affect multiline editors.
+                .size_full(),
         )
 }
 
-fn primary(id: &'static str, label: &'static str, disabled: bool) -> Button {
-    Button::new(id)
-        .primary()
-        .label(label)
-        .disabled(disabled)
+fn primary(
+    id: &'static str,
+    label: &'static str,
+    disabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let (top, bottom, fill) = if disabled {
+        (BORDER_TOP, BORDER, FIELD)
+    } else {
+        (AMBER, PRIMARY, PRIMARY)
+    };
+    frame(rgb(top).into(), rgb(bottom).into())
         .w_full()
         .h(px(48.))
-        .rounded(px(12.))
-        .text_color(rgb(TEXT))
-        .text_size(px(20.))
-        .font_weight(FontWeight::BOLD)
+        .child(
+            Button::new(id)
+                .accessibility_label(label)
+                .disabled(disabled)
+                .size_full()
+                .rounded(px(11.))
+                .bg(rgb(fill))
+                .hover(|button| button.bg(rgb(AMBER)))
+                .active(|button| button.bg(rgb(PRIMARY)))
+                .focus_visible(|button| button.border_1().border_color(rgb(TEXT)))
+                .text_color(rgb(TEXT))
+                .text_size(px(20.))
+                .line_height(px(24.))
+                .font_weight(FontWeight::BOLD)
+                .child(label)
+                .on_click(on_click),
+        )
 }
 
 fn link(id: &'static str, label: &'static str, disabled: bool) -> Button {
     Button::new(id)
-        .text()
-        .label(label)
+        .accessibility_label(label)
         .disabled(disabled)
-        .p_0()
-        .h(px(18.))
+        .h(px(17.))
+        .line_height(px(17.))
         .text_color(rgb(AMBER))
         .text_size(px(14.))
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .hover(|link| link.underline())
+        .focus_visible(|link| link.underline())
+        .child(label)
 }
 
 fn mask_email(email: &str) -> String {

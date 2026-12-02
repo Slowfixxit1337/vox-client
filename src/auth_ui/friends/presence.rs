@@ -62,13 +62,34 @@ impl PresenceView {
         self.filter != Filter::All && self.snapshot.is_none()
     }
 
+    pub(super) fn filter_label(&self) -> &'static str {
+        self.filter.label()
+    }
+
+    pub(super) fn available(&self) -> bool {
+        self.snapshot.is_some()
+    }
+
+    pub(super) fn is_active(&self, username: &str) -> bool {
+        Filter::Online.includes(self.status(username))
+    }
+
+    pub(super) fn status_color(&self, username: &str) -> Option<u32> {
+        Some(match self.status(username)? {
+            PublicPresence::Online => 0x22c55e,
+            PublicPresence::Away => 0xf59e0b,
+            PublicPresence::DoNotDisturb => 0xdc2626,
+            PublicPresence::Offline => 0x888888,
+        })
+    }
+
     pub(super) fn status_label(&self, username: &str) -> impl IntoElement {
-        let (label, color) = match self.status(username) {
-            Some(PublicPresence::Online) => ("Online", 0x22c55e),
-            Some(PublicPresence::Away) => ("Away", 0xf59e0b),
-            Some(PublicPresence::DoNotDisturb) => ("Do not disturb", 0xfca5a5),
-            Some(PublicPresence::Offline) => ("Offline", MUTED),
-            None => ("Status unavailable", MUTED),
+        let label = match self.status(username) {
+            Some(PublicPresence::Online) => "Online",
+            Some(PublicPresence::Away) => "Away",
+            Some(PublicPresence::DoNotDisturb) => "Do not disturb",
+            Some(PublicPresence::Offline) => "Offline",
+            None => "Status unavailable",
         };
         div()
             .flex()
@@ -76,7 +97,6 @@ impl PresenceView {
             .gap(px(5.))
             .text_size(px(11.))
             .text_color(rgb(MUTED))
-            .child(div().size(px(6.)).rounded_full().bg(rgb(color)))
             .child(label)
     }
 }
@@ -92,11 +112,15 @@ impl AuthView {
             while updates.changed().await.is_ok() {
                 let snapshot = updates.borrow_and_update().clone();
                 if view
-                    .update_in(cx, |view, _, cx| {
+                    .update_in(cx, |view, window, cx| {
                         let presence = &mut view.social.presence;
+                        let connection_changed = presence.snapshot.is_some() != snapshot.is_some();
                         presence.snapshot = snapshot;
                         if presence.snapshot.is_none() {
                             presence.menu_open = false;
+                        }
+                        if connection_changed {
+                            view.refresh_friends(window, cx);
                         }
                         cx.notify();
                     })
@@ -110,16 +134,19 @@ impl AuthView {
 
     pub(super) fn presence_filters(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.social.presence.filter;
-        div().flex().gap(px(6.)).children(
+        div().flex().gap(px(4.)).children(
             [Filter::All, Filter::Online, Filter::Offline]
                 .into_iter()
                 .map(|filter| {
                     button(filter.label(), filter.label(), false)
-                        .bg(rgb(if filter == selected {
-                            0x2b313a
-                        } else {
-                            0x141414
-                        }))
+                        .h(px(32.))
+                        .w(px(if filter == Filter::All { 48. } else { 66. }))
+                        .when(filter == selected, |button| {
+                            button
+                                .bg(rgb(0x12141a))
+                                .border_1()
+                                .border_color(rgb(0x2b313a))
+                        })
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.social.presence.filter = filter;
                             cx.notify();

@@ -10,7 +10,10 @@ use std::{
     path::{Path, PathBuf},
 };
 use vox_protocol::auth::{DeviceRecord, Operation, Outcome, device_enrollment_message};
+use vox_protocol::direct::{DirectAction, DirectRequest, DirectResult, RequestState};
 use zeroize::Zeroizing;
+
+pub(super) mod mls;
 
 const IDENTITY_SIZE: usize = 48;
 const MAX_LOCAL_BLOB: usize = 16 * 1024;
@@ -42,8 +45,8 @@ pub(super) struct DeviceStore {
     entropy: Vec<u8>,
 }
 
-struct Identity {
-    id: [u8; 16],
+pub(super) struct Identity {
+    pub(super) id: [u8; 16],
     key: Ed25519KeyPair,
 }
 
@@ -94,7 +97,7 @@ impl Client {
         records: Vec<DeviceRecord>,
     ) -> Result<DeviceSnapshot> {
         let store = self.device_store(username)?;
-        store.snapshot(username, &store.identity()?, records)
+        store.snapshot(username, Some(&store.identity()?), records)
     }
 
     pub async fn verify_device(
@@ -104,24 +107,41 @@ impl Client {
         id: [u8; 16],
         supplied: &str,
     ) -> Result<DeviceSnapshot> {
-        let mut snapshot = self.device_catalog(username, session).await?;
-        let entry = snapshot
+        let snapshot = self.device_catalog(username, session).await?;
+        self.device_store(username)?.verify(snapshot, id, supplied)
+    }
+
+    pub(crate) async fn peer_devices(
+        &self,
+        owner: &str,
+        session: &str,
+        request: &DirectRequest,
+        fingerprint: Option<&str>,
+    ) -> Result<DeviceSnapshot> {
+        ensure!(
+            request.state == RequestState::Accepted,
+            "Chat request is pending"
+        );
+        let DirectResult::PeerDevices { username, devices } = self
+            .direct_request(session, DirectAction::PeerDevices { id: request.id })
+            .await?
+        else {
+            bail!("Peer device directory is unavailable");
+        };
+        ensure!(username == request.username, "Peer identity changed");
+        let store = self.peer_device_store(owner, &username)?;
+        let snapshot = store.snapshot(&username, None, devices)?;
+        let Some(supplied) = fingerprint else {
+            return Ok(snapshot);
+        };
+        let normalized = normalize_fingerprint(supplied)?;
+        let id = snapshot
             .entries
-            .iter_mut()
-            .find(|entry| entry.id == id)
-            .context("Device disappeared from the directory")?;
-        ensure!(
-            matches!(entry.state, TrustState::Unverified | TrustState::Verified),
-            "Device key changed or the device is unavailable"
-        );
-        let expected = normalize_fingerprint(&entry.fingerprint)?;
-        ensure!(
-            normalize_fingerprint(supplied)? == expected,
-            "Fingerprint differs from the selected device"
-        );
-        self.device_store(username)?.pin(id, &expected)?;
-        entry.state = TrustState::Verified;
-        Ok(snapshot)
+            .iter()
+            .find(|entry| normalize_fingerprint(&entry.fingerprint).ok() == Some(normalized))
+            .map(|entry| entry.id)
+            .context("Fingerprint differs from the current peer directory")?;
+        store.verify(snapshot, id, supplied)
     }
 
     pub async fn revoke_device(
@@ -160,15 +180,34 @@ impl Client {
             .join(hex::encode(Sha256::digest(&entropy)));
         Ok(DeviceStore { base, entropy })
     }
+
+    fn peer_device_store(&self, owner: &str, peer: &str) -> Result<DeviceStore> {
+        let DeviceStore { base, entropy } = self.device_store(owner)?;
+        let entropy = [entropy.as_slice(), b"\0peer\0", peer.as_bytes()].concat();
+        let base = base
+            .join("peers")
+            .join(hex::encode(Sha256::digest(&entropy)));
+        Ok(DeviceStore { base, entropy })
+    }
 }
 
 impl Identity {
-    fn public_key(&self) -> [u8; 32] {
+    pub(super) fn public_key(&self) -> [u8; 32] {
         self.key
             .public_key()
             .as_ref()
             .try_into()
             .expect("Ed25519 has a 32-byte public key")
+    }
+}
+
+impl openmls_traits::signatures::Signer for Identity {
+    fn sign(&self, payload: &[u8]) -> Result<Vec<u8>, openmls_traits::signatures::SignerError> {
+        Ok(self.key.sign(payload).as_ref().to_vec())
+    }
+
+    fn signature_scheme(&self) -> openmls_traits::types::SignatureScheme {
+        openmls_traits::types::SignatureScheme::ED25519
     }
 }
 
@@ -194,7 +233,7 @@ impl DeviceStore {
         super::write_atomic(&self.base.join(file), ciphertext.bytes()?)
     }
 
-    fn identity(&self) -> Result<Identity> {
+    pub(super) fn identity(&self) -> Result<Identity> {
         let path = self.base.join("identity.dpapi");
         if self.read(&path, b"identity")?.is_none() {
             let mut fresh = Zeroizing::new([0; IDENTITY_SIZE]);
@@ -218,7 +257,7 @@ impl DeviceStore {
     fn snapshot(
         &self,
         username: &str,
-        identity: &Identity,
+        identity: Option<&Identity>,
         devices: Vec<DeviceRecord>,
     ) -> Result<DeviceSnapshot> {
         ensure!(
@@ -235,7 +274,7 @@ impl DeviceStore {
             let digest = fingerprint(username, &record.device_id, &record.public_key);
             let state = if record.revoked {
                 TrustState::Revoked
-            } else if record.device_id == identity.id {
+            } else if let Some(identity) = identity.filter(|local| local.id == record.device_id) {
                 if record.public_key == identity.public_key() {
                     TrustState::Local
                 } else {
@@ -281,8 +320,34 @@ impl DeviceStore {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        entries.sort_by_key(|entry| (entry.id != identity.id, entry.id));
+        let local = identity.map(|identity| identity.id);
+        entries.sort_by_key(|entry| (Some(entry.id) != local, entry.id));
         Ok(DeviceSnapshot { entries })
+    }
+
+    fn verify(
+        &self,
+        mut snapshot: DeviceSnapshot,
+        id: [u8; 16],
+        supplied: &str,
+    ) -> Result<DeviceSnapshot> {
+        let entry = snapshot
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .context("Device disappeared from the directory")?;
+        ensure!(
+            matches!(entry.state, TrustState::Unverified | TrustState::Verified),
+            "Device key changed or the device is unavailable"
+        );
+        let expected = normalize_fingerprint(&entry.fingerprint)?;
+        ensure!(
+            normalize_fingerprint(supplied)? == expected,
+            "Fingerprint differs from the selected device"
+        );
+        self.pin(id, &expected)?;
+        entry.state = TrustState::Verified;
+        Ok(snapshot)
     }
 
     fn pin(&self, id: [u8; 16], digest: &[u8; 32]) -> Result<()> {
@@ -318,18 +383,23 @@ impl DeviceStore {
     }
 
     fn read(&self, path: &Path, purpose: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.read_bounded(path, purpose, MAX_LOCAL_BLOB)
+    }
+
+    fn read_bounded(
+        &self,
+        path: &Path,
+        purpose: &[u8],
+        limit: usize,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>> {
         let file = match fs::File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
         let mut encrypted = Vec::new();
-        file.take((MAX_LOCAL_BLOB + 1) as u64)
-            .read_to_end(&mut encrypted)?;
-        ensure!(
-            encrypted.len() <= MAX_LOCAL_BLOB,
-            "Vox device profile is too large"
-        );
+        file.take((limit + 1) as u64).read_to_end(&mut encrypted)?;
+        ensure!(encrypted.len() <= limit, "Vox device profile is too large");
         let clear = protect(&encrypted, &self.protection_entropy(purpose), false)?;
         Ok(Some(Zeroizing::new(clear.bytes()?.to_vec())))
     }
@@ -421,7 +491,7 @@ mod tests {
             revoked,
         };
         let state = |records| -> Result<TrustState> {
-            Ok(store.snapshot("Nova", &first, records)?.entries[0].state)
+            Ok(store.snapshot("Nova", Some(&first), records)?.entries[0].state)
         };
         assert_eq!(state(vec![device(key, false)])?, TrustState::Unverified);
         let digest = fingerprint("Nova", &id, &key);

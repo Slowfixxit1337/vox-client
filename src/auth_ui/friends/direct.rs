@@ -1,28 +1,92 @@
 use super::*;
+use crate::auth_net::{DeviceSnapshot, DirectChat, TrustState};
+use gpui_kit::component::input::{Textarea, TextareaState};
 use vox_protocol::direct::{
     Decision, DirectAction, DirectRequest, DirectResult, DmPolicy, RequestState,
 };
 
 pub(super) struct DirectView {
     input: Entity<InputState>,
+    fingerprint: Entity<InputState>,
+    message: Entity<TextareaState>,
+    message_search: Entity<InputState>,
     requests: Vec<DirectRequest>,
     policy: Option<DmPolicy>,
     notice: Option<&'static str>,
     pending: Option<(String, [u8; 16])>,
     busy: bool,
     queued: bool,
+    peer: Option<PeerCheck>,
+    chat: Option<ChatPanel>,
+    _fingerprint_submit: Subscription,
+    _message_submit: Subscription,
+    _message_search: Subscription,
+}
+
+struct ChatPanel {
+    request: DirectRequest,
+    snapshot: Option<DirectChat>,
+    busy: bool,
+    refresh_queued: bool,
+    notice: Option<&'static str>,
+}
+
+struct PeerCheck {
+    request: DirectRequest,
+    snapshot: Option<DeviceSnapshot>,
+    comparing: bool,
+    notice: Option<&'static str>,
 }
 
 impl DirectView {
     pub(super) fn new(window: &mut Window, cx: &mut Context<AuthView>) -> Self {
+        let fingerprint =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Fingerprint from the other PC"));
+        let fingerprint_submit =
+            cx.subscribe_in(&fingerprint, window, |view, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. })
+                    && view.social.section == Section::ChatRequests
+                    && let Some(peer) = &view.social.direct.peer
+                {
+                    view.check_peer(peer.request.clone(), true, window, cx);
+                }
+            });
+        let message = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Write a message")
+                .rows(2)
+                .submit_on_enter(true)
+        });
+        let message_submit = cx.subscribe_in(&message, window, |view, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { shift: false, .. })
+                && view.social.section == Section::ChatRequests
+            {
+                view.sync_secure_chat(true, window, cx);
+            }
+            cx.notify();
+        });
+        let message_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search this chat"));
+        let search_subscription =
+            cx.subscribe_in(&message_search, window, |_, _, _: &InputEvent, _, cx| {
+                cx.notify()
+            });
         Self {
             input: cx.new(|cx| InputState::new(window, cx).placeholder("@username")),
+            fingerprint,
+            message,
+            message_search,
             requests: Vec::new(),
             policy: None,
             notice: None,
             pending: None,
             busy: false,
             queued: false,
+            peer: None,
+            chat: None,
+            _fingerprint_submit: fingerprint_submit,
+            _message_submit: message_submit,
+            _message_search: search_subscription,
         }
     }
 
@@ -33,12 +97,183 @@ impl DirectView {
         self.pending = None;
         self.busy = false;
         self.queued = false;
+        self.peer = None;
+        self.chat = None;
         self.input
+            .update(cx, |field, cx| field.set_value("", window, cx));
+        self.fingerprint
+            .update(cx, |field, cx| field.set_value("", window, cx));
+        self.message
+            .update(cx, |field, cx| field.set_value("", window, cx));
+        self.message_search
             .update(cx, |field, cx| field.set_value("", window, cx));
     }
 }
 
 impl AuthView {
+    fn sync_secure_chat(&mut self, send: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Screen::Friends(session) = &self.screen else {
+            return;
+        };
+        let direct = &mut self.social.direct;
+        let Some(chat) = &mut direct.chat else {
+            return;
+        };
+        if chat.busy {
+            chat.refresh_queued |= !send;
+            return;
+        }
+        let text = if send {
+            let input = direct.message.read(cx).value().trim().to_owned();
+            if input.is_empty()
+                || input.len() > 1800
+                || !chat
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.ready && !snapshot.queued)
+            {
+                return;
+            }
+            Some(input)
+        } else {
+            None
+        };
+        chat.busy = true;
+        chat.notice = None;
+        let request = chat.request.clone();
+        let id = request.id;
+        let client = self.client.clone();
+        let owner = session.username.clone();
+        let token = session.token.clone();
+        let generation = self.social.generation;
+        let task = self.runtime.spawn(async move {
+            client
+                .sync_direct_chat(&owner, &token, &request, text)
+                .await
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                if view.social.generation != generation {
+                    return;
+                }
+                let direct = &mut view.social.direct;
+                let Some(chat) = direct.chat.as_mut().filter(|chat| chat.request.id == id) else {
+                    return;
+                };
+                chat.busy = false;
+                let refresh = std::mem::take(&mut chat.refresh_queued);
+                match result {
+                    Ok(Ok(snapshot)) => {
+                        chat.snapshot = Some(snapshot);
+                        if send {
+                            direct.message.update(cx, |field, cx| field.set_value("", window, cx));
+                        }
+                    }
+                    _ => {
+                        chat.snapshot = None;
+                        chat.notice = Some("Couldn't sync this chat. Check that the peer has one verified, active device and try again.");
+                    }
+                }
+                if refresh {
+                    view.sync_secure_chat(false, window, cx);
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    fn check_peer(
+        &mut self,
+        request: DirectRequest,
+        verify: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Screen::Friends(session) = &self.screen else {
+            return;
+        };
+        let direct = &mut self.social.direct;
+        if direct.busy || request.state != RequestState::Accepted {
+            return;
+        }
+        let fingerprint = verify.then(|| direct.fingerprint.read(cx).value().trim().to_owned());
+        if fingerprint.as_deref() == Some("") {
+            return;
+        }
+        direct.busy = true;
+        direct.peer = Some(PeerCheck {
+            request: request.clone(),
+            snapshot: None,
+            comparing: verify,
+            notice: None,
+        });
+        let generation = self.social.generation;
+        let client = self.client.clone();
+        let owner = session.username.clone();
+        let token = session.token.clone();
+        let task = self.runtime.spawn(async move {
+            client
+                .peer_devices(&owner, &token, &request, fingerprint.as_deref())
+                .await
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                if view.social.generation != generation {
+                    return;
+                }
+                let direct = &mut view.social.direct;
+                direct.busy = false;
+                if let Some(peer) = &mut direct.peer {
+                    peer.snapshot = match result {
+                        Ok(Ok(snapshot)) => {
+                            if verify {
+                                peer.comparing = false;
+                                peer.notice = Some("Device verified.");
+                                direct
+                                    .fingerprint
+                                    .update(cx, |field, cx| field.set_value("", window, cx));
+                            }
+                            Some(snapshot)
+                        }
+                        _ => {
+                            peer.notice = Some(if verify {
+                                "Couldn't verify that fingerprint against the current devices."
+                            } else {
+                                "Couldn't load the peer's current devices."
+                            });
+                            None
+                        }
+                    };
+                }
+                if std::mem::take(&mut direct.queued) {
+                    view.refresh_direct(window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn open_chat_request(
+        &mut self,
+        username: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_social(Section::ChatRequests, window, cx);
+        let input = &self.social.direct.input;
+        if let Some(username) = username {
+            input.update(cx, |input, cx| {
+                input.set_value(format!("@{username}"), window, cx)
+            });
+        }
+        input.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
     pub(in crate::auth_ui) fn refresh_direct(
         &mut self,
         window: &mut Window,
@@ -113,6 +348,22 @@ impl AuthView {
                 let changed = match result {
                     Ok(Ok(DirectResult::Directory { policy, requests })) => {
                         direct.policy = Some(policy);
+                        if let Some(peer) = &direct.peer
+                            && !requests.contains(&peer.request)
+                        {
+                            direct.peer = None;
+                            direct
+                                .fingerprint
+                                .update(cx, |field, cx| field.set_value("", window, cx));
+                        }
+                        if let Some(chat) = &direct.chat
+                            && !requests.contains(&chat.request)
+                        {
+                            direct.chat = None;
+                            direct
+                                .message
+                                .update(cx, |field, cx| field.set_value("", window, cx));
+                        }
                         direct.requests = requests;
                         false
                     }
@@ -139,6 +390,8 @@ impl AuthView {
                 };
                 if changed | std::mem::take(&mut direct.queued) {
                     view.refresh_direct(window, cx);
+                } else {
+                    view.sync_secure_chat(false, window, cx);
                 }
                 cx.notify();
             });
@@ -149,6 +402,9 @@ impl AuthView {
 
     pub(super) fn direct_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let direct = &self.social.direct;
+        if let Some(chat) = &direct.chat {
+            return self.secure_chat_panel(chat, cx);
+        }
         div()
             .flex()
             .flex_col()
@@ -188,6 +444,12 @@ impl AuthView {
                     ),
             )
             .children(direct.notice.map(|notice| div().text_sm().child(notice)))
+            .children(
+                direct
+                    .peer
+                    .as_ref()
+                    .map(|peer| self.peer_check_panel(peer, cx)),
+            )
             .when(direct.requests.is_empty(), |pane| {
                 pane.child(div().text_sm().child("No chat requests."))
             })
@@ -217,7 +479,45 @@ impl AuthView {
                             .text_sm()
                             .child(format!("@{}", request.username))
                             .when(request.state == RequestState::Accepted, |row| {
-                                row.child("Accepted · secure setup required")
+                                let request = request.clone();
+                                let chat_request = request.clone();
+                                row.child(
+                                    button(
+                                        format!("peer-device-{}", hex::encode(id)),
+                                        "Verify devices",
+                                        direct.busy,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |view, _, window, cx| {
+                                            view.social
+                                                .direct
+                                                .fingerprint
+                                                .update(cx, |field, cx| {
+                                                    field.set_value("", window, cx)
+                                                });
+                                            view.check_peer(request.clone(), false, window, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    button(
+                                        format!("open-secure-chat-{}", hex::encode(id)),
+                                        "Open chat",
+                                        direct.busy,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |view, _, window, cx| {
+                                            view.social.direct.chat = Some(ChatPanel {
+                                                request: chat_request.clone(),
+                                                snapshot: None,
+                                                busy: false,
+                                                refresh_queued: false,
+                                                notice: None,
+                                            });
+                                            view.sync_secure_chat(false, window, cx);
+                                        },
+                                    )),
+                                )
                             })
                             .children(actions.iter().map(|(label, decision)| {
                                 let decision = *decision;
@@ -232,6 +532,224 @@ impl AuthView {
                             }))
                     })),
             )
+            .into_any_element()
+    }
+
+    fn secure_chat_panel(&self, chat: &ChatPanel, cx: &mut Context<Self>) -> AnyElement {
+        let direct = &self.social.direct;
+        let ready = chat
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.ready && !snapshot.queued);
+        let message = direct.message.read(cx).value();
+        let search = direct.message_search.read(cx).value().trim().to_lowercase();
+        let send_disabled =
+            !ready || chat.busy || message.trim().is_empty() || message.trim().len() > 1800;
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        button("secure-chat-back", "Back to requests", chat.busy).on_click(
+                            cx.listener(|view, _, window, cx| {
+                                view.social.direct.chat = None;
+                                view.social
+                                    .direct
+                                    .message
+                                    .update(cx, |field, cx| field.set_value("", window, cx));
+                                view.social
+                                    .direct
+                                    .message_search
+                                    .update(cx, |field, cx| field.set_value("", window, cx));
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(div().flex_1().child(format!("@{}", chat.request.username)))
+                    .child(
+                        button("secure-chat-refresh", "Refresh", chat.busy).on_click(cx.listener(
+                            |view, _, window, cx| view.sync_secure_chat(false, window, cx),
+                        )),
+                    ),
+            )
+            .children(chat.notice)
+            .when(chat.snapshot.is_some(), |panel| {
+                panel.child(social_input(&direct.message_search, "Search this chat"))
+            })
+            .when(chat.busy && chat.snapshot.is_none(), |panel| {
+                panel.child("Opening secure chat…")
+            })
+            .children(chat.snapshot.as_ref().map(|snapshot| {
+                let messages: Vec<_> = snapshot
+                    .messages
+                    .iter()
+                    .filter(|message| {
+                        search.is_empty() || message.text.to_lowercase().contains(&search)
+                    })
+                    .collect();
+                div()
+                    .id("direct-mls-history")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(px(8.))
+                    .rounded(px(8.))
+                    .bg(rgb(PANEL))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .when(!snapshot.ready, |list| {
+                        list.child("Waiting for your peer to open this chat.")
+                    })
+                    .when(snapshot.queued, |list| {
+                        list.child("A secure packet is queued for delivery.")
+                    })
+                    .when(!search.is_empty() && messages.is_empty(), |list| {
+                        list.child("No matching messages.")
+                    })
+                    .children(messages.into_iter().map(|message| {
+                        div()
+                            .child(div().text_color(rgb(MUTED)).child(if message.mine {
+                                "You".to_owned()
+                            } else {
+                                format!("@{}", chat.request.username)
+                            }))
+                            .child(message.text.clone())
+                    }))
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div().min_w_0().flex_1().child(
+                            Textarea::new(&direct.message)
+                                .aria_label("Private message")
+                                .appearance(false)
+                                .bg(rgb(FIELD))
+                                .rounded(px(8.))
+                                .w_full()
+                                .disabled(!ready || chat.busy),
+                        ),
+                    )
+                    .child(button("secure-chat-send", "Send", send_disabled).on_click(
+                        cx.listener(|view, _, window, cx| view.sync_secure_chat(true, window, cx)),
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn peer_check_panel(&self, peer: &PeerCheck, cx: &mut Context<Self>) -> AnyElement {
+        let direct = &self.social.direct;
+        let request = peer.request.clone();
+        let verify_request = request.clone();
+        let has_unverified = peer.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot
+                .entries
+                .iter()
+                .any(|entry| entry.state == TrustState::Unverified)
+        });
+        div()
+            .p(px(12.))
+            .rounded(px(8.))
+            .bg(rgb(PANEL))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(format!("@{} · Devices", request.username))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.))
+                            .child(
+                                button("peer-device-refresh", "Refresh", direct.busy).on_click(
+                                    cx.listener(move |view, _, window, cx| {
+                                        view.check_peer(request.clone(), false, window, cx);
+                                    }),
+                                ),
+                            )
+                            .child(button("peer-device-close", "Close", direct.busy).on_click(
+                                cx.listener(|view, _, window, cx| {
+                                    view.social.direct.peer = None;
+                                    view.social
+                                        .direct
+                                        .fingerprint
+                                        .update(cx, |field, cx| field.set_value("", window, cx));
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+            .when(direct.busy && peer.snapshot.is_none(), |panel| {
+                panel.child(if peer.comparing {
+                    "Verifying…"
+                } else {
+                    "Loading devices…"
+                })
+            })
+            .children(peer.notice)
+            .children(peer.snapshot.as_ref().map(|snapshot| {
+                div()
+                    .id("peer-device-list")
+                    .max_h(px(150.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .when(snapshot.entries.is_empty(), |list| {
+                        list.child("No devices registered.")
+                    })
+                    .children(snapshot.entries.iter().map(|entry| {
+                        let label = match entry.state {
+                            TrustState::Unverified => "Unverified",
+                            TrustState::Verified => "Verified",
+                            TrustState::Changed => "Key changed",
+                            TrustState::Revoked => "Revoked",
+                            TrustState::Missing => "Missing",
+                            TrustState::Local => "This PC",
+                        };
+                        div().child(format!("{} · {label}", hex::encode(entry.id)))
+                    }))
+            }))
+            .when(has_unverified || peer.comparing, |panel| {
+                panel
+                    .child("Get the full fingerprint directly from the other PC, outside Vox.")
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div().min_w_0().flex_1().child(
+                                    social_input(
+                                        &direct.fingerprint,
+                                        "Independently received fingerprint",
+                                    )
+                                    .disabled(direct.busy),
+                                ),
+                            )
+                            .child(
+                                button("peer-device-verify", "Verify fingerprint", direct.busy)
+                                    .flex_shrink_0()
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.check_peer(verify_request.clone(), true, window, cx);
+                                    })),
+                            ),
+                    )
+            })
             .into_any_element()
     }
 }

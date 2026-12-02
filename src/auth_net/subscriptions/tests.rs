@@ -16,6 +16,8 @@ use vox_protocol::{
     },
 };
 
+mod mls;
+
 #[test]
 fn checkpoint_discards_duplicate_events_and_rejects_gaps() -> Result<()> {
     let stream = [42; 16];
@@ -947,6 +949,68 @@ async fn wss_communities_admit_once_and_recheck_channel_access() -> Result<()> {
         guest.community(session, Action::Open { community }).await?,
         Reply::Opened(view) if view.channels.iter().all(|channel| channel.id != staff)
     ));
+    let (mut guest_events, _) = guest.open_subscription().await?;
+    let snapshot: AccountSnapshot = response(
+        &request_reply(
+            &mut guest_events,
+            2,
+            &GetAccountSnapshot {
+                session: session.clone(),
+            },
+        )
+        .await?,
+        2,
+    )?;
+    for (channel, body, op) in [
+        (staff, "Private after demotion", [19; 16]),
+        (general, "Public after demotion", [20; 16]),
+    ] {
+        assert!(matches!(
+            owner
+                .community(
+                    &owner_session,
+                    Action::Post {
+                        channel,
+                        body: body.into(),
+                        reply_to: None,
+                        client_op_id: op,
+                    }
+                )
+                .await?,
+            Reply::Posted(_)
+        ));
+    }
+    let batch: AccountEvents = response(
+        &request_reply(
+            &mut guest_events,
+            3,
+            &Resume {
+                session: session.clone(),
+                cursor: Some(snapshot.cursor),
+            },
+        )
+        .await?,
+        3,
+    )?;
+    assert_eq!(
+        batch.events,
+        vec![vox_protocol::AccountEvent {
+            sequence: snapshot.cursor.sequence + 1,
+            change: AccountChange::SocialChanged,
+        }]
+    );
+    assert_eq!(
+        guest
+            .community(
+                session,
+                Action::Search {
+                    channel: staff,
+                    query: "Private after demotion".into(),
+                }
+            )
+            .await?,
+        Reply::Rejected(CommunityError::Unavailable)
+    );
     assert_eq!(
         guest
             .community(
@@ -1067,6 +1131,22 @@ async fn wss_communities_admit_once_and_recheck_channel_access() -> Result<()> {
         guest.community(session, Action::Open { community }).await?,
         Reply::Rejected(CommunityError::Unavailable)
     );
+    assert_eq!(
+        guest
+            .community(
+                session,
+                Action::Search {
+                    channel: general,
+                    query: "Public after demotion".into(),
+                }
+            )
+            .await?,
+        Reply::Rejected(CommunityError::Unavailable)
+    );
+    assert_eq!(
+        guest.community(session, Action::Inbox).await?,
+        Reply::Inbox(vec![])
+    );
     Ok(())
 }
 
@@ -1080,9 +1160,16 @@ async fn wss_direct_requests_follow_privacy_and_blocks() -> Result<()> {
     let (root, _, bound, _api) = fixture().await?;
     let alice = client_at(root.path(), bound, "alice")?;
     let bob = client_at(root.path(), bound, "bob")?;
+    let outsider = client_at(root.path(), bound, "outsider")?;
     let mail = root.path().join("mail");
     let a = register(&alice, "Alice", &mail).await?;
     let b = register(&bob, "Bob", &mail).await?;
+    let c = register(&outsider, "Outsider", &mail).await?;
+    let bob_devices = bob.device_catalog("Bob", &b).await?;
+    let [bob_device] = bob_devices.entries.as_slice() else {
+        anyhow::bail!("expected only Bob's local device");
+    };
+    assert_eq!(bob_device.state, TrustState::Local);
     let request = Action::Request {
         username: "@bob".into(),
         client_op_id: [3; 16],
@@ -1100,6 +1187,11 @@ async fn wss_direct_requests_follow_privacy_and_blocks() -> Result<()> {
         anyhow::bail!("missing chat request")
     };
     assert_eq!(sent.state, RequestState::Outgoing);
+    let peer_devices = Action::PeerDevices { id: sent.id };
+    assert_eq!(
+        alice.direct_request(&a, peer_devices.clone()).await?,
+        Reply::Rejected(SocialError::Unavailable)
+    );
     assert_eq!(
         alice.direct_request(&a, request.clone()).await?,
         Reply::Updated(sent.clone())
@@ -1120,13 +1212,55 @@ async fn wss_direct_requests_follow_privacy_and_blocks() -> Result<()> {
     assert!(
         matches!(accepted,Reply::Updated(ref current) if current.state==RequestState::Accepted)
     );
-    bob.contact_privacy(
-        &b,
-        PrivacyAction::Block {
-            username: "Alice".into(),
-        },
-    )
-    .await?;
+    assert_eq!(
+        outsider.direct_request(&c, peer_devices.clone()).await?,
+        Reply::Rejected(SocialError::Unavailable)
+    );
+    let Reply::Updated(accepted) = alice.direct_request(&a, request.clone()).await? else {
+        anyhow::bail!("missing accepted chat request");
+    };
+    let before = alice.peer_devices("Alice", &a, &accepted, None).await?;
+    assert_eq!(before.entries.len(), 1);
+    assert_eq!(before.entries[0].state, TrustState::Unverified);
+    assert!(
+        alice
+            .peer_devices("Alice", &a, &accepted, Some(&"00".repeat(32)))
+            .await
+            .is_err()
+    );
+    let verified = alice
+        .peer_devices("Alice", &a, &accepted, Some(&bob_device.fingerprint))
+        .await?;
+    assert_eq!(verified.entries[0].state, TrustState::Verified);
+    let alice = client_at(root.path(), bound, "alice")?;
+    let remembered = alice.peer_devices("Alice", &a, &accepted, None).await?;
+    assert_eq!(remembered.entries[0].state, TrustState::Verified);
+
+    let bob_second = client_at(root.path(), bound, "bob-second")?;
+    let b2 = sign_in(&bob_second, "Bob").await?;
+    bob_second.device_catalog("Bob", &b2).await?;
+    bob_second.revoke_device("Bob", &b2, bob_device.id).await?;
+    let revoked = alice.peer_devices("Alice", &a, &accepted, None).await?;
+    assert!(
+        revoked
+            .entries
+            .iter()
+            .any(|entry| entry.id == bob_device.id && entry.state == TrustState::Revoked)
+    );
+    assert!(
+        alice
+            .peer_devices("Alice", &a, &accepted, Some(&bob_device.fingerprint))
+            .await
+            .is_err()
+    );
+    bob_second
+        .contact_privacy(
+            &b2,
+            PrivacyAction::Block {
+                username: "Alice".into(),
+            },
+        )
+        .await?;
     assert!(
         matches!(alice.direct_request(&a,Action::List).await?,Reply::Directory {requests,..} if requests.is_empty())
     );
@@ -1134,16 +1268,158 @@ async fn wss_direct_requests_follow_privacy_and_blocks() -> Result<()> {
         alice.direct_request(&a, request.clone()).await?,
         Reply::Rejected(SocialError::Unavailable)
     );
-    bob.contact_privacy(
-        &b,
-        PrivacyAction::Unblock {
-            username: "Alice".into(),
-        },
-    )
-    .await?;
+    assert_eq!(
+        alice.direct_request(&a, peer_devices).await?,
+        Reply::Rejected(SocialError::Unavailable)
+    );
+    bob_second
+        .contact_privacy(
+            &b2,
+            PrivacyAction::Unblock {
+                username: "Alice".into(),
+            },
+        )
+        .await?;
     assert!(
         matches!(alice.direct_request(&a,request).await?,Reply::Updated(current) if current.state==RequestState::Canceled)
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires VOX_TEST_EVENTS_API and VOX_TEST_EVENTS_TLS"]
+async fn wss_direct_relay_replays_and_rechecks_device_access() -> Result<()> {
+    use vox_protocol::direct::{
+        Decision, DirectAction as Action, DirectResult as Reply, DmPolicy, MAX_RELAY_PACKET,
+    };
+
+    let (root, binary, bound, mut api) = fixture().await?;
+    let alice = client_at(root.path(), bound, "alice-relay")?;
+    let bob = client_at(root.path(), bound, "bob-relay")?;
+    let mail = root.path().join("mail");
+    let a = register(&alice, "Alice", &mail).await?;
+    let b = register(&bob, "Bob", &mail).await?;
+    let alice_devices = alice.device_catalog("Alice", &a).await?;
+    let alice_id = alice_devices.entries[0].id;
+    assert_eq!(
+        bob.direct_request(&b, Action::SetPolicy(DmPolicy::AllowRequests))
+            .await?,
+        Reply::PolicySet
+    );
+    let Reply::Updated(request) = alice
+        .direct_request(
+            &a,
+            Action::Request {
+                username: "Bob".into(),
+                client_op_id: [1; 16],
+            },
+        )
+        .await?
+    else {
+        anyhow::bail!("missing chat request");
+    };
+    let id = request.id;
+    let history = Action::RelayHistory { id, after: 0 };
+    let packet = vec![0x04, 0x80, 0x00, 0xfe, 0x8a];
+    let send = Action::Relay {
+        id,
+        client_op_id: [2; 16],
+        packet: packet.clone(),
+    };
+    let unavailable = Reply::Rejected(SocialError::Unavailable);
+    assert_eq!(alice.direct_request(&a, send.clone()).await?, unavailable);
+    assert!(matches!(
+        bob.direct_request(
+            &b,
+            Action::Resolve {
+                id,
+                decision: Decision::Accept
+            }
+        )
+        .await?,
+        Reply::Updated(_)
+    ));
+    assert_eq!(bob.direct_request(&b, history.clone()).await?, unavailable);
+    let bob_devices = bob.device_catalog("Bob", &b).await?;
+    let bob_id = bob_devices.entries[0].id;
+    let (mut events, _) = bob.open_subscription().await?;
+    let snapshot: AccountSnapshot = response(
+        &request_reply(&mut events, 2, &GetAccountSnapshot { session: b.clone() }).await?,
+        2,
+    )?;
+    let (first, retry) = tokio::join!(
+        alice.direct_request(&a, send.clone()),
+        alice.direct_request(&a, send.clone()),
+    );
+    assert_eq!(first?, Reply::RelayStored { sequence: 1 });
+    assert_eq!(retry?, Reply::RelayStored { sequence: 1 });
+    for (client_op_id, packet) in [
+        ([2; 16], vec![0x05]),
+        ([3; 16], vec![]),
+        ([3; 16], vec![0x07; MAX_RELAY_PACKET + 1]),
+    ] {
+        assert_eq!(
+            alice
+                .direct_request(
+                    &a,
+                    Action::Relay {
+                        id,
+                        client_op_id,
+                        packet
+                    }
+                )
+                .await?,
+            Reply::Rejected(SocialError::InvalidAction)
+        );
+    }
+    let update: AccountEvents = response(
+        &request_reply(
+            &mut events,
+            3,
+            &Resume {
+                session: b.clone(),
+                cursor: Some(snapshot.cursor),
+            },
+        )
+        .await?,
+        3,
+    )?;
+    assert_eq!(
+        update.events,
+        vec![vox_protocol::AccountEvent {
+            sequence: snapshot.cursor.sequence + 1,
+            change: AccountChange::SocialChanged,
+        }]
+    );
+    api.stop()?;
+    let _api = Api::start(&binary, root.path(), bound).await?;
+    let Reply::RelayPackets(packets) = bob.direct_request(&b, history.clone()).await? else {
+        anyhow::bail!("missing relay history after restart");
+    };
+    assert_eq!(packets.len(), 1);
+    assert_eq!(packets[0].sequence, 1);
+    assert_eq!(packets[0].sender_device, alice_id);
+    assert_eq!(packets[0].packet, packet);
+    assert_eq!(
+        bob.direct_request(&b, Action::RelayHistory { id, after: 1 })
+            .await?,
+        Reply::RelayPackets(vec![])
+    );
+    let bob_second = client_at(root.path(), bound, "bob-relay-second")?;
+    let b2 = sign_in(&bob_second, "Bob").await?;
+    bob_second.device_catalog("Bob", &b2).await?;
+    bob_second.revoke_device("Bob", &b2, bob_id).await?;
+    assert!(bob.direct_request(&b, history.clone()).await.is_err());
+    bob_second
+        .contact_privacy(
+            &b2,
+            PrivacyAction::Block {
+                username: "Alice".into(),
+            },
+        )
+        .await?;
+    assert_eq!(alice.direct_request(&a, send).await?, unavailable);
+    assert_eq!(bob_second.direct_request(&b2, history).await?, unavailable);
     Ok(())
 }
 

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<module type="EMPTY_MODULE" version="4">
+  <component name="NewModuleRootManager">
+    <content url="file://$MODULE_DIR$">
+      <sourceFolder url="file://$MODULE_DIR$/target/audio-targets-smoke/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/target/recovery-check-0445081c24064c2ca61b30884f3029f9/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/target/recovery-check-0445081c24064c2ca61b30884f3029f9/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/target/recovery-check-3512ea08245b44759ddf309f0b66c00b/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/target/recovery-check-3512ea08245b44759ddf309f0b66c00b/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/target/recovery-check-6574cf1f6cff4dfa8cf2859ddee8d7e2/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/target/recovery-check-6574cf1f6cff4dfa8cf2859ddee8d7e2/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/target/recovery-check-75f70908850d42a09695fefb482477f0/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/target/recovery-check-75f70908850d42a09695fefb482477f0/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/target/recovery-check-ccace6c14aad480c8ac5c5e9ff4c7da7/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/target/recovery-check-ccace6c14aad480c8ac5c5e9ff4c7da7/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/target/recovery-check-e6ef7294f08e4af49388bd2035ba6df9/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/target/recovery-check-e6ef7294f08e4af49388bd2035ba6df9/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/target/recovery-check-f2c1ce56e21148d4b35b26071aeec897/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/target/recovery-check-f2c1ce56e21148d4b35b26071aeec897/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/target/recovery-check-f5e9172fde8d42de89141e34cf5e6622/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/target/recovery-check-f5e9172fde8d42de89141e34cf5e6622/tests" isTestSource="true" />
+      <excludeFolder url="file://$MODULE_DIR$/target/audio-targets-smoke/target" />
+      <excludeFolder url="file://$MODULE_DIR$/target/recovery-check-0445081c24064c2ca61b30884f3029f9/target" />
+      <excludeFolder url="file://$MODULE_DIR$/target/recovery-check-3512ea08245b44759ddf309f0b66c00b/target" />
+      <excludeFolder url="file://$MODULE_DIR$/target/recovery-check-6574cf1f6cff4dfa8cf2859ddee8d7e2/target" />
+      <excludeFolder url="file://$MODULE_DIR$/target/recovery-check-75f70908850d42a09695fefb482477f0/target" />
+      <excludeFolder url="file://$MODULE_DIR$/target/recovery-check-ccace6c14aad480c8ac5c5e9ff4c7da7/target" />
+      <excludeFolder url="file://$MODULE_DIR$/target/recovery-check-e6ef7294f08e4af49388bd2035ba6df9/target" />
+      <excludeFolder url="file://$MODULE_DIR$/target/recovery-check-f2c1ce56e21148d4b35b26071aeec897/target" />
+      <excludeFolder url="file://$MODULE_DIR$/target/recovery-check-f5e9172fde8d42de89141e34cf5e6622/target" />
+      <excludeFolder url="file://$MODULE_DIR$/target/wasapi-native-test/target" />
+    </content>
+    <orderEntry type="inheritedJdk" />
+    <orderEntry type="sourceFolder" forTests="false" />
+  </component>
+</module>

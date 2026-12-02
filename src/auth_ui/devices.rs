@@ -81,6 +81,7 @@ impl AuthView {
                         view.refresh_community(window, cx);
                         view.refresh_community_badge(window, cx);
                         view.refresh_direct(window, cx);
+                        view.refresh_groups(window, cx);
                     })
                     .is_err()
                 {

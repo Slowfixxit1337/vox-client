@@ -29,6 +29,8 @@ mod devices;
 mod direct;
 mod social;
 mod subscriptions;
+pub(crate) use devices::mls::DirectChat;
+pub(crate) use devices::mls::group::GroupChat;
 pub use devices::{DeviceSnapshot, TrustState};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(15);

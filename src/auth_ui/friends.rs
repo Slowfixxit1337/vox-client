@@ -2,6 +2,7 @@ use super::*;
 use gpui_kit::base::Button;
 mod community;
 mod direct;
+mod groups;
 mod presence;
 mod privacy;
 use presence::PresenceView;
@@ -10,7 +11,23 @@ use vox_protocol::social::{
     Contact, Relationship, Resolution, SocialAction, SocialError, SocialResult,
 };
 
-const ROW_HEIGHT: f32 = 38.;
+const SURFACE: u32 = 0x0a0a0a;
+const PANEL: u32 = 0x141414;
+const LINE: u32 = 0x2a2a2a;
+
+const HOME: &[u8] = include_bytes!("../../assets/friends/home.svg");
+const FRIENDS: &[u8] = include_bytes!("../../assets/friends/friends.svg");
+const REQUESTS: &[u8] = include_bytes!("../../assets/friends/requests.svg");
+const ADD: &[u8] = include_bytes!("../../assets/friends/add.svg");
+const SEARCH: &[u8] = include_bytes!("../../assets/friends/search.svg");
+const SETTINGS: &[u8] = include_bytes!("../../assets/friends/settings.svg");
+const MINIMIZE: &[u8] = include_bytes!("../../assets/friends/minimize.svg");
+const MAXIMIZE: &[u8] = include_bytes!("../../assets/friends/maximize.svg");
+const CLOSE: &[u8] = include_bytes!("../../assets/friends/close.svg");
+const MORE: &[u8] = include_bytes!("../../assets/friends/more.svg");
+const MESSAGE: &[u8] = include_bytes!("../../assets/friends/message.svg");
+
+const ROW_HEIGHT: f32 = 32.;
 const ROW_GAP: f32 = 4.;
 const TRANSITION: Duration = Duration::from_millis(160);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
@@ -24,9 +41,29 @@ enum Section {
     Privacy,
     Communities,
     ChatRequests,
+    Groups,
 }
 
 impl Section {
+    const ALL: [Self; 7] = [
+        Self::Friends,
+        Self::Requests,
+        Self::AddFriend,
+        Self::Privacy,
+        Self::Communities,
+        Self::ChatRequests,
+        Self::Groups,
+    ];
+
+    fn icon(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Friends => Some(FRIENDS),
+            Self::Requests => Some(REQUESTS),
+            Self::AddFriend => Some(ADD),
+            _ => None,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Friends => "Friends",
@@ -35,6 +72,7 @@ impl Section {
             Self::Privacy => "Privacy",
             Self::Communities => "Communities",
             Self::ChatRequests => "Chat Requests",
+            Self::Groups => "Group Chats",
         }
     }
 
@@ -46,6 +84,7 @@ impl Section {
 #[derive(Default)]
 struct Directory {
     contacts: Vec<Contact>,
+    loaded: bool,
     offline: bool,
     refreshing: bool,
     refresh_queued: bool,
@@ -53,8 +92,9 @@ struct Directory {
     mutating: bool,
     pending_send: Option<(String, [u8; 16])>,
     notice: Option<&'static str>,
-    request_to_show: Option<([u8; 16], Relationship)>,
+    request_to_show: Option<Contact>,
     confirm_removal: Option<[u8; 16]>,
+    open_actions: Option<[u8; 16]>,
 }
 
 pub(super) struct SocialView {
@@ -70,12 +110,13 @@ pub(super) struct SocialView {
     privacy: privacy::PrivacyView,
     community: community::Communities,
     direct: direct::DirectView,
+    groups: groups::GroupPanel,
 }
 
 impl SocialView {
     pub(super) fn new(window: &mut Window, cx: &mut Context<AuthView>) -> Self {
         Self {
-            target: cx.new(|cx| InputState::new(window, cx).placeholder("@username")),
+            target: cx.new(|cx| InputState::new(window, cx).placeholder("Username")),
             search: cx.new(|cx| InputState::new(window, cx).placeholder("Search friends")),
             directory: Directory::default(),
             section: Section::default(),
@@ -87,6 +128,7 @@ impl SocialView {
             privacy: privacy::PrivacyView::new(window, cx),
             community: community::Communities::new(window, cx),
             direct: direct::DirectView::new(window, cx),
+            groups: groups::GroupPanel::new(window, cx),
         }
     }
 
@@ -101,6 +143,7 @@ impl SocialView {
         self.privacy.reset(window, cx);
         self.community.reset(window, cx);
         self.direct.reset(window, cx);
+        self.groups.reset(window, cx);
         self.search
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.target
@@ -132,7 +175,9 @@ impl AuthView {
             self.social.transition = (!reduced_motion).then_some((now, top));
             self.social.section = section;
             self.social.directory.notice = None;
+            self.social.directory.request_to_show = None;
             self.social.directory.confirm_removal = None;
+            self.social.directory.open_actions = None;
             if section == Section::AddFriend {
                 self.social
                     .target
@@ -148,6 +193,9 @@ impl AuthView {
             }
             if section == Section::ChatRequests {
                 self.refresh_direct(window, cx);
+            }
+            if section == Section::Groups {
+                self.refresh_groups(window, cx);
             }
             cx.notify();
         }
@@ -205,8 +253,11 @@ impl AuthView {
                 if let Ok((contacts, offline)) = result {
                     if let Some(contacts) = contacts {
                         directory.contacts = contacts;
+                        directory.loaded = true;
                     }
                     directory.offline = offline;
+                } else {
+                    directory.offline = true;
                 }
                 if std::mem::take(&mut directory.refresh_queued) {
                     view.refresh_friends(window, cx);
@@ -221,10 +272,15 @@ impl AuthView {
         if self.social.section != Section::AddFriend
             || !matches!(self.screen, Screen::Friends(_))
             || self.social.directory.mutating
+            || self.social.directory.offline
+            || self.social.directory.request_to_show.is_some()
         {
             return;
         }
         let username = self.social.target.read(cx).value().trim().to_owned();
+        if username.trim_start_matches('@').is_empty() {
+            return;
+        }
         let directory = &mut self.social.directory;
         let client_op_id = match &directory.pending_send {
             Some((previous, id)) if previous.eq_ignore_ascii_case(&username) => *id,
@@ -259,13 +315,14 @@ impl AuthView {
             return;
         };
         let directory = &mut self.social.directory;
-        if directory.mutating {
+        if directory.mutating || directory.offline {
             return;
         }
         directory.mutating = true;
         directory.notice = None;
         directory.request_to_show = None;
         directory.confirm_removal = None;
+        directory.open_actions = None;
         let is_send = matches!(action, SocialAction::Send { .. });
         let generation = self.social.generation;
         let client = self.client.clone();
@@ -289,7 +346,7 @@ impl AuthView {
                                 contact.relationship,
                                 Relationship::Incoming | Relationship::Outgoing
                             )
-                            .then_some((contact.request_id, contact.relationship));
+                            .then(|| contact.clone());
                         }
                         relationship_notice(contact.relationship, is_send)
                     }
@@ -318,24 +375,28 @@ impl AuthView {
         }
         let directory = &self.social.directory;
         let section = self.social.section;
+        let wide = window.viewport_size().width >= px(1010.);
         let sidebar = div()
-            .w(px(123.))
+            .w(px(if wide { 240. } else { 176. }))
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .p(px(10.))
-            .bg(rgb(0x141414))
+            .pt(px(4.))
+            .px(px(4.))
+            .rounded_t(px(12.))
+            .bg(rgb(PANEL))
             .child(
-                div()
-                    .px(px(6.))
-                    .pb(px(10.))
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .truncate()
-                    .child(format!("@{}", session.username)),
+                button("find-chat", "Find or start a chat", false)
+                    .h(px(32.))
+                    .w_full()
+                    .bg(rgb(0x1b1e24))
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.open_chat_request(None, window, cx);
+                    })),
             )
             .child(
                 div()
+                    .mt(px(12.))
                     .relative()
                     .flex()
                     .flex_col()
@@ -347,60 +408,92 @@ impl AuthView {
                             .right_0()
                             .top(px(top))
                             .h(px(ROW_HEIGHT))
-                            .rounded(px(9.))
-                            .bg(rgb(0x0a0a0a)),
+                            .rounded(px(8.))
+                            .bg(rgb(SURFACE)),
                     )
-                    .children(
-                        [
-                            Section::Friends,
-                            Section::Requests,
-                            Section::AddFriend,
-                            Section::Privacy,
-                            Section::Communities,
-                            Section::ChatRequests,
-                        ]
-                        .into_iter()
-                        .map(|tab| {
-                            Button::new(tab.label())
-                                .h(px(ROW_HEIGHT))
-                                .w_full()
-                                .rounded(px(9.))
-                                .text_sm()
-                                .text_color(rgb(TEXT))
-                                .focus_visible(|button| button.border_1().border_color(rgb(AMBER)))
-                                .child(
-                                    if tab == Section::Communities
-                                        && self.social.community.unread_channels() > 0
-                                    {
-                                        format!(
-                                            "{} · {}",
-                                            tab.label(),
-                                            self.social.community.unread_channels()
-                                        )
-                                    } else {
-                                        tab.label().to_owned()
-                                    },
-                                )
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.select_social(tab, window, cx)
-                                }))
-                        }),
-                    ),
+                    .children(Section::ALL.into_iter().map(|tab| {
+                        let count = match tab {
+                            Section::Requests => directory
+                                .contacts
+                                .iter()
+                                .filter(|contact| contact.relationship == Relationship::Incoming)
+                                .count(),
+                            Section::Communities => self.social.community.unread_channels(),
+                            _ => 0,
+                        };
+                        Button::new(tab.label())
+                            .accessibility_label(tab.label())
+                            .h(px(ROW_HEIGHT))
+                            .w_full()
+                            .px(px(8.))
+                            .rounded(px(8.))
+                            .text_size(px(12.))
+                            .text_color(rgb(TEXT))
+                            .focus_visible(|button| button.border_1().border_color(rgb(AMBER)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(tab.label())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .when(count > 0, |row| row.child(count.to_string()))
+                                            .children(
+                                                tab.icon().map(|bytes| icon(bytes, 16., TEXT)),
+                                            ),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.select_social(tab, window, cx);
+                            }))
+                    })),
             )
+            .child(div().mx(px(6.)).my(px(12.)).h(px(1.)).bg(rgb(LINE)))
             .child(div().flex_1())
-            .child(self.presence_controls(cx))
             .child(
-                button("social-settings", "Settings", self.busy).on_click(cx.listener(
-                    |view, _, window, cx| {
-                        if let Screen::Friends(session) = &view.screen {
-                            view.switch(Screen::AccountSettings(session.clone()), window, cx);
-                        }
-                    },
-                )),
-            )
-            .child(
-                button("social-sign-out", "Sign out", self.busy)
-                    .on_click(cx.listener(|view, _, window, cx| view.sign_out(window, cx))),
+                div()
+                    .mb(px(8.))
+                    .p(px(8.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .bg(rgb(0x1c1c1c))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(avatar(&session.username, 24., None))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(format!("@{}", session.username)),
+                            )
+                            .child(
+                                icon_button("social-settings", "Settings", SETTINGS, self.busy)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        if let Screen::Friends(session) = &view.screen {
+                                            view.switch(
+                                                Screen::AccountSettings(session.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            ),
+                    )
+                    .child(self.presence_controls(cx))
+                    .child(
+                        button("social-sign-out", "Sign out", self.busy)
+                            .on_click(cx.listener(|view, _, window, cx| view.sign_out(window, cx))),
+                    ),
             );
         let body = match section {
             Section::Friends => self.friends_directory(cx),
@@ -409,56 +502,209 @@ impl AuthView {
             Section::Privacy => self.privacy_panel(cx),
             Section::Communities => self.community_panel(&session.username, cx),
             Section::ChatRequests => self.direct_panel(cx),
+            Section::Groups => self.groups_panel(&session.username, cx),
         };
+        let social_page = matches!(
+            section,
+            Section::Friends | Section::Requests | Section::AddFriend
+        );
         div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x12141a))
+            .bg(rgb(SURFACE))
             .text_color(rgb(TEXT))
             .font_family("Inter")
+            .text_size(px(12.))
             .child(
                 div()
-                    .h(px(43.))
+                    .h(px(26.))
                     .flex_shrink_0()
-                    .px(px(20.))
                     .flex()
                     .items_center()
-                    .window_control_area(gpui_kit::WindowControlArea::Drag)
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Vox"),
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag),
+                    )
+                    .child(
+                        icon_button("vox-minimize", "Minimize", MINIMIZE, false)
+                            .on_click(|_, window, _| window.minimize_window()),
+                    )
+                    .child(
+                        icon_button("vox-maximize", "Maximize or restore", MAXIMIZE, false)
+                            .on_click(|_, window, _| window.zoom_window()),
+                    )
+                    .child(
+                        icon_button("vox-close", "Close", CLOSE, false)
+                            .on_click(|_, window, _| window.remove_window()),
+                    ),
             )
             .child(
-                div().flex().flex_1().min_h_0().child(sidebar).child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .p(px(16.))
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .text_size(px(20.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(section.label()),
-                        )
-                        .children(directory.offline.then(|| {
-                            div()
-                                .text_sm()
-                                .text_color(rgb(AMBER))
-                                .child("Friends unavailable · showing saved list")
-                        }))
-                        .children(
-                            directory
-                                .notice
-                                .map(|notice| div().text_sm().text_color(rgb(MUTED)).child(notice)),
-                        )
-                        .child(body),
-                ),
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .w(px(51.))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                icon_button("vox-home", "Home", HOME, false)
+                                    .size(px(32.))
+                                    .bg(rgb(0x020617))
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.select_social(Section::Friends, window, cx);
+                                    })),
+                            )
+                            .child(div().w(px(24.)).h(px(1.)).bg(rgb(LINE))),
+                    )
+                    .child(sidebar)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(24.))
+                            .pr(px(8.))
+                            .pb(px(8.))
+                            .pl(px(if wide { 32. } else { 16. }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .flex()
+                                    .flex_col()
+                                    .pt(px(4.))
+                                    .gap(px(14.))
+                                    .child(
+                                        div()
+                                            .text_size(px(24.))
+                                            .line_height(px(30.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0xffffff))
+                                            .child(section.label()),
+                                    )
+                                    .when(directory.offline && social_page, |body| {
+                                        body.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .text_color(rgb(AMBER))
+                                                .child(if directory.loaded {
+                                                    "Disconnected · showing saved contacts"
+                                                } else {
+                                                    "Friends are unavailable"
+                                                })
+                                                .child(
+                                                    button(
+                                                        "friends-retry",
+                                                        "Retry",
+                                                        directory.refreshing,
+                                                    )
+                                                    .on_click(cx.listener(|view, _, window, cx| {
+                                                        view.refresh_friends(window, cx)
+                                                    })),
+                                                ),
+                                        )
+                                    })
+                                    .children(
+                                        directory
+                                            .notice
+                                            .filter(|_| {
+                                                social_page && section != Section::AddFriend
+                                            })
+                                            .map(|notice| {
+                                                div().text_color(rgb(TEXT)).child(notice)
+                                            }),
+                                    )
+                                    .child(body),
+                            )
+                            .when(wide && social_page, |main| {
+                                main.child(self.active_friends())
+                            }),
+                    ),
             )
             .into_any_element()
+    }
+
+    fn active_friends(&self) -> impl IntoElement {
+        let presence = &self.social.presence;
+        let active: Vec<_> = self
+            .social
+            .directory
+            .contacts
+            .iter()
+            .filter(|contact| {
+                contact.relationship == Relationship::Friend
+                    && presence.is_active(&contact.username)
+            })
+            .collect();
+        div()
+            .id("active-friends")
+            .w(px(256.))
+            .flex_shrink_0()
+            .p(px(12.))
+            .rounded(px(12.))
+            .bg(rgb(PANEL))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Active Friends"),
+                    )
+                    .child(
+                        div()
+                            .rounded(px(8.))
+                            .bg(rgb(0x202020))
+                            .px(px(8.))
+                            .py(px(3.))
+                            .child(active.len().to_string()),
+                    ),
+            )
+            .when(active.is_empty(), |pane| {
+                pane.child(div().text_color(rgb(MUTED)).child(if presence.available() {
+                    "No friends online."
+                } else {
+                    "Presence is unavailable."
+                }))
+            })
+            .children(active.into_iter().map(|contact| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .p(px(8.))
+                    .rounded(px(8.))
+                    .bg(rgb(SURFACE))
+                    .child(avatar(
+                        &contact.username,
+                        24.,
+                        presence.status_color(&contact.username),
+                    ))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .child(div().truncate().child(format!("@{}", contact.username)))
+                            .child(presence.status_label(&contact.username)),
+                    )
+            }))
     }
 
     fn friends_directory(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -469,15 +715,14 @@ impl AuthView {
             .value()
             .trim()
             .to_ascii_lowercase();
-        let mut contacts = self
-            .social
-            .directory
+        let directory = &self.social.directory;
+        let presence = &self.social.presence;
+        let mut contacts = directory
             .contacts
             .iter()
             .filter(|contact| contact.relationship == Relationship::Friend)
             .peekable();
         let empty = contacts.peek().is_none();
-        let presence = &self.social.presence;
         let rows: Vec<_> = contacts
             .filter(|contact| {
                 contact
@@ -488,152 +733,306 @@ impl AuthView {
             .filter(|contact| presence.includes(&contact.username))
             .map(|contact| self.friend_row(contact, cx))
             .collect();
-        let hint = if empty {
-            "No friends yet."
+
+        let hint = if !directory.loaded {
+            (!directory.offline).then_some("Loading friends…")
+        } else if empty {
+            Some("No friends yet.")
         } else if presence.filter_needs_snapshot() {
-            "Presence is unavailable."
+            Some("Presence is unavailable.")
         } else {
-            "No matching friends."
+            Some("No matching friends.")
         };
+
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .child(social_input(&self.social.search, "Search friends"))
-            .child(self.presence_filters(cx))
-            .when(rows.is_empty(), |body| {
-                body.child(div().text_sm().child(hint))
-                    .when(empty, |body| {
-                        body.child(button("social-empty-add", "Add Friend", false).on_click(
-                            cx.listener(|view, _, window, cx| {
-                                view.select_social(Section::AddFriend, window, cx)
-                            }),
-                        ))
-                    })
-                    .when(!empty && !search.is_empty(), |body| {
-                        body.child(
-                            button("friends-clear-search", "Clear search", false).on_click(
-                                cx.listener(|view, _, window, cx| {
-                                    view.social
-                                        .search
-                                        .update(cx, |input, cx| input.set_value("", window, cx));
-                                    view.social
-                                        .search
-                                        .read(cx)
-                                        .focus_handle(cx)
-                                        .focus(window, cx);
-                                    cx.notify();
-                                }),
-                            ),
-                        )
-                    })
-            })
+            .gap(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(self.presence_filters(cx))
+                    .child(
+                        div().min_w_0().flex_1().child(
+                            social_input(&self.social.search, "Search friends")
+                                .prefix(icon(SEARCH, 14., MUTED)),
+                        ),
+                    ),
+            )
+            .child(div().text_color(rgb(MUTED)).child(format!(
+                "{} friends · {}",
+                presence.filter_label(),
+                rows.len()
+            )))
             .child(
                 div()
                     .id("friends-list")
-                    .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
+                    .rounded(px(12.))
+                    .bg(rgb(PANEL))
+                    .p(px(8.))
+                    .when(rows.is_empty(), |list| {
+                        list.children(
+                            hint.map(|hint| div().p(px(8.)).text_color(rgb(TEXT)).child(hint)),
+                        )
+                        .when(directory.loaded && empty, |list| {
+                            list.child(button("social-empty-add", "Add Friend", false).on_click(
+                                cx.listener(|view, _, window, cx| {
+                                    view.select_social(Section::AddFriend, window, cx);
+                                }),
+                            ))
+                        })
+                        .when(!empty && !search.is_empty(), |list| {
+                            list.child(
+                                button("friends-clear-search", "Clear search", false).on_click(
+                                    cx.listener(|view, _, window, cx| {
+                                        view.social.search.update(cx, |input, cx| {
+                                            input.set_value("", window, cx)
+                                        });
+                                        view.social
+                                            .search
+                                            .read(cx)
+                                            .focus_handle(cx)
+                                            .focus(window, cx);
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                        })
+                    })
                     .children(rows),
             )
             .into_any_element()
     }
 
     fn friend_requests(&self, cx: &mut Context<Self>) -> AnyElement {
-        let direction = self.social.request_direction;
-        let mut contacts: Vec<_> = self
-            .social
-            .directory
-            .contacts
-            .iter()
-            .filter(|contact| contact.relationship == direction)
-            .collect();
-        contacts.sort_by_key(|contact| Some(contact.request_id) != self.social.selected_request);
+        let directory = &self.social.directory;
+        if !directory.loaded {
+            return div()
+                .text_color(rgb(MUTED))
+                .when(!directory.offline, |pane| pane.child("Loading requests…"))
+                .into_any_element();
+        }
+        let groups = if self.social.selected_request.is_some()
+            && self.social.request_direction == Relationship::Outgoing
+        {
+            [
+                ("Outgoing", Relationship::Outgoing),
+                ("Incoming", Relationship::Incoming),
+            ]
+        } else {
+            [
+                ("Incoming", Relationship::Incoming),
+                ("Outgoing", Relationship::Outgoing),
+            ]
+        };
         div()
+            .id("friend-requests")
             .flex_1()
             .min_h_0()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .child(
-                div().flex().gap(px(6.)).children(
-                    [
-                        ("Incoming", Relationship::Incoming),
-                        ("Outgoing", Relationship::Outgoing),
-                    ]
-                    .into_iter()
-                    .map(|(label, kind)| {
-                        button(label, label, false)
-                            .bg(rgb(if direction == kind {
-                                0x202020
-                            } else {
-                                0x12141a
-                            }))
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.social.request_direction = kind;
-                                view.social.selected_request = None;
-                                cx.notify();
-                            }))
-                    }),
-                ),
-            )
-            .when(contacts.is_empty(), |pane| {
-                pane.child(div().text_sm().text_color(rgb(MUTED)).child("No requests."))
-            })
-            .child(
+            .gap(px(20.))
+            .children(groups.into_iter().map(|(label, direction)| {
+                let mut contacts: Vec<_> = directory
+                    .contacts
+                    .iter()
+                    .filter(|contact| contact.relationship == direction)
+                    .collect();
+                contacts.sort_by_key(|contact| {
+                    Some(contact.request_id) != self.social.selected_request
+                });
                 div()
-                    .id(if direction == Relationship::Incoming {
-                        "incoming-list"
-                    } else {
-                        "outgoing-list"
-                    })
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
-                    .children(
-                        contacts
-                            .into_iter()
-                            .map(|contact| self.friend_row(contact, cx)),
-                    ),
-            )
+                    .gap(px(8.))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(label))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .p(px(8.))
+                            .rounded(px(12.))
+                            .bg(rgb(PANEL))
+                            .when(contacts.is_empty(), |group| {
+                                group.child(div().p(px(8.)).text_color(rgb(MUTED)).child(
+                                    match direction {
+                                        Relationship::Incoming => "No incoming requests.",
+                                        _ => "No outgoing requests.",
+                                    },
+                                ))
+                            })
+                            .children(
+                                contacts
+                                    .into_iter()
+                                    .map(|contact| self.friend_row(contact, cx)),
+                            ),
+                    )
+            }))
             .into_any_element()
     }
 
     fn add_friend(&self, cx: &mut Context<Self>) -> AnyElement {
         let directory = &self.social.directory;
+        let send_disabled = directory.offline
+            || directory.mutating
+            || self
+                .social
+                .target
+                .read(cx)
+                .value()
+                .trim()
+                .trim_start_matches('@')
+                .is_empty();
+        let card = if let Some(contact) = &directory.request_to_show {
+            let id = contact.request_id;
+            let direction = contact.relationship;
+            let outgoing = direction == Relationship::Outgoing;
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().size(px(8.)).rounded_full().bg(rgb(if outgoing {
+                            0x22c55e
+                        } else {
+                            AMBER
+                        })))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(if outgoing {
+                                    "Request sent"
+                                } else {
+                                    "Incoming request"
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(avatar(&contact.username, 32., None))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(format!("@{}", contact.username)),
+                        )
+                        .child(
+                            button("social-view-requests", "View requests", false)
+                                .h(px(32.))
+                                .px(px(12.))
+                                .bg(rgb(0x12141a))
+                                .border_1()
+                                .border_color(rgb(0x2b313a))
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.social.request_direction = direction;
+                                    view.social.selected_request = Some(id);
+                                    view.select_social(Section::Requests, window, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    button("social-send-another", "Add another friend", false).on_click(
+                        cx.listener(|view, _, window, cx| {
+                            view.social.directory.request_to_show = None;
+                            view.social.directory.notice = None;
+                            view.social
+                                .target
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                            view.social
+                                .target
+                                .read(cx)
+                                .focus_handle(cx)
+                                .focus(window, cx);
+                            cx.notify();
+                        }),
+                    ),
+                )
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(div().font_weight(FontWeight::MEDIUM).child("Username"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                social_input(&self.social.target, "Friend's username")
+                                    .h(px(36.))
+                                    .text_size(px(13.))
+                                    .bg(rgb(0x12141a))
+                                    .border_1()
+                                    .border_color(rgb(0x2b313a))
+                                    .prefix(div().text_size(px(14.)).child("@"))
+                                    .disabled(directory.mutating),
+                            ),
+                        )
+                        .child(
+                            button(
+                                "social-send",
+                                if directory.mutating {
+                                    "Sending…"
+                                } else {
+                                    "Send request"
+                                },
+                                send_disabled,
+                            )
+                            .flex_shrink_0()
+                            .h(px(32.))
+                            .px(px(12.))
+                            .bg(rgb(0x12141a))
+                            .border_1()
+                            .border_color(rgb(0x2b313a))
+                            .opacity(if send_disabled { 0.45 } else { 1. })
+                            .on_click(cx.listener(
+                                |view, _, window, cx| view.send_friend_request(window, cx),
+                            )),
+                        ),
+                )
+                .children(
+                    directory
+                        .notice
+                        .map(|notice| div().text_color(rgb(TEXT)).child(notice)),
+                )
+        };
         div()
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .child(social_input(&self.social.target, "Friend's username"))
+            .gap(px(16.))
             .child(
-                button("social-send", "Send request", directory.mutating).on_click(
-                    cx.listener(|view, _, window, cx| view.send_friend_request(window, cx)),
-                ),
+                div()
+                    .text_size(px(13.))
+                    .child("Send a request using your friend’s Vox username."),
             )
-            .children(directory.request_to_show.map(|(id, direction)| {
-                button("social-view-requests", "View requests", false).on_click(cx.listener(
-                    move |view, _, window, cx| {
-                        view.social.request_direction = direction;
-                        view.social.selected_request = Some(id);
-                        view.select_social(Section::Requests, window, cx);
-                    },
-                ))
-            }))
+            .child(card.p(px(16.)).rounded(px(12.)).bg(rgb(PANEL)))
             .into_any_element()
     }
 
     fn friend_row(&self, contact: &Contact, cx: &mut Context<Self>) -> AnyElement {
         let id = contact.request_id;
-        let disabled = self.social.directory.mutating;
+        let directory = &self.social.directory;
+        let disabled = directory.mutating || directory.offline;
         let mut actions = div().flex().items_center().gap(px(4.));
         match contact.relationship {
             Relationship::Incoming => {
@@ -656,7 +1055,7 @@ impl AuthView {
                         ),
                     );
             }
-            Relationship::Friend => {
+            Relationship::Friend if directory.open_actions == Some(id) => {
                 let username = contact.username.clone();
                 actions =
                     actions
@@ -674,33 +1073,68 @@ impl AuthView {
                                 })),
                         );
             }
+            Relationship::Friend => {
+                let username = contact.username.clone();
+                actions = actions
+                    .child(
+                        icon_button(
+                            format!("chat-friend-{}", hex::encode(id)),
+                            "Request a chat",
+                            MESSAGE,
+                            disabled,
+                        )
+                        .on_click(cx.listener(
+                            move |view, _, window, cx| {
+                                view.open_chat_request(Some(&username), window, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        icon_button(
+                            format!("more-friend-{}", hex::encode(id)),
+                            "Friend actions",
+                            MORE,
+                            disabled,
+                        )
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.social.directory.open_actions = Some(id);
+                            cx.notify();
+                        })),
+                    );
+            }
             _ => {}
         }
         div()
-            .min_h(px(40.))
+            .min_h(px(48.))
+            .flex_shrink_0()
             .flex()
             .items_center()
             .justify_between()
             .gap(px(4.))
             .px(px(8.))
             .rounded(px(8.))
-            .bg(rgb(if self.social.selected_request == Some(id) {
-                0x2b313a
-            } else {
-                0x202020
-            }))
+            .when(self.social.selected_request == Some(id), |row| {
+                row.bg(rgb(0x2b313a))
+            })
             .child(
                 div()
+                    .flex()
                     .min_w_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(avatar(
+                        &contact.username,
+                        32.,
+                        self.social.presence.status_color(&contact.username),
+                    ))
                     .child(
                         div()
-                            .text_sm()
-                            .truncate()
-                            .child(format!("@{}", contact.username)),
-                    )
-                    .when(contact.relationship == Relationship::Friend, |row| {
-                        row.child(self.social.presence.status_label(&contact.username))
-                    }),
+                            .min_w_0()
+                            .child(div().truncate().child(format!("@{}", contact.username)))
+                            .when(contact.relationship == Relationship::Friend, |row| {
+                                row.child(self.social.presence.status_label(&contact.username))
+                            }),
+                    ),
             )
             .child(actions.flex_shrink_0())
             .into_any_element()
@@ -716,7 +1150,7 @@ impl AuthView {
         button(
             format!("{label}-{}", hex::encode(id)),
             label,
-            self.social.directory.mutating,
+            self.social.directory.mutating || self.social.directory.offline,
         )
         .on_click(cx.listener(move |view, _, window, cx| {
             view.perform_social(
@@ -731,11 +1165,119 @@ impl AuthView {
     }
 }
 
-fn social_input(input: &Entity<InputState>, label: &'static str) -> impl IntoElement {
+fn avatar(username: &str, width: f32, status: Option<u32>) -> impl IntoElement {
+    let initial = username
+        .chars()
+        .next()
+        .map_or_else(String::new, |c| c.to_uppercase().collect());
+    div()
+        .relative()
+        .size(px(width))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(rgb(0x2b313a))
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_weight(FontWeight::MEDIUM)
+        .child(initial)
+        .children(status.map(|fill| {
+            div()
+                .absolute()
+                .bottom_0()
+                .right_0()
+                .size(px(9.))
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(PANEL))
+                .bg(rgb(fill))
+        }))
+}
+
+fn icon_button(
+    id: impl Into<gpui_kit::ElementId>,
+    label: &'static str,
+    bytes: &'static [u8],
+    disabled: bool,
+) -> Button {
+    Button::new(id)
+        .accessibility_label(label)
+        .disabled(disabled)
+        .size(px(26.))
+        .rounded(px(8.))
+        .hover(|button| button.bg(rgb(LINE)))
+        .focus_visible(|button| button.border_1().border_color(rgb(AMBER)))
+        .child(icon(bytes, 16., TEXT))
+}
+
+pub(super) fn place_window(window: &Window, show_friends: bool) {
+    use windows::Win32::{
+        Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        },
+        UI::WindowsAndMessaging::{
+            SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow,
+        },
+    };
+
+    let Ok(RawWindowHandle::Win32(handle)) =
+        HasWindowHandle::window_handle(window).map(|handle| handle.as_raw())
+    else {
+        return;
+    };
+    let hwnd = HWND(handle.hwnd.get() as _);
+    unsafe {
+        if window.is_maximized() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetWindowRgn(hwnd, None, true);
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let mut client = RECT::default();
+        let mut frame = RECT::default();
+        if GetMonitorInfoW(monitor, &mut info).as_bool()
+            && GetClientRect(hwnd, &mut client).is_ok()
+            && GetWindowRect(hwnd, &mut frame).is_ok()
+        {
+            let scale = window.scale_factor();
+            let work = info.rcWork;
+            let (width, height) = if show_friends {
+                (1152., 648.)
+            } else {
+                (480., 540.)
+            };
+            let width = ((width * scale).round() as i32 + frame.right - frame.left - client.right)
+                .min(work.right - work.left);
+            let height =
+                ((height * scale).round() as i32 + frame.bottom - frame.top - client.bottom)
+                    .min(work.bottom - work.top);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                work.left + (work.right - work.left - width) / 2,
+                work.top + (work.bottom - work.top - height) / 2,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+    }
+    if !show_friends {
+        clip_card(window);
+    }
+}
+
+fn social_input(input: &Entity<InputState>, label: &'static str) -> Input {
     Input::new(input)
         .aria_label(label)
         .appearance(false)
-        .bg(rgb(0x202020))
+        .bordered(false)
+        .h(px(32.))
+        .text_size(px(12.))
+        .bg(rgb(0x1b1e24))
         .rounded(px(8.))
         .w_full()
         .px(px(10.))
@@ -748,7 +1290,7 @@ fn button(id: impl Into<gpui_kit::ElementId>, label: &'static str, disabled: boo
         .px(px(7.))
         .h(px(29.))
         .rounded(px(7.))
-        .text_sm()
+        .text_size(px(12.))
         .text_color(rgb(TEXT))
         .hover(|button| button.bg(rgb(0x2a2a2a)))
         .focus_visible(|button| button.border_1().border_color(rgb(AMBER)))
