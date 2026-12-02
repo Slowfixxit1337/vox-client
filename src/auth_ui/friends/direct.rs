@@ -112,6 +112,60 @@ impl DirectView {
 
 impl AuthView {
     fn sync_secure_chat(&mut self, send: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_secure_chat_inner(send, None, window, cx);
+    }
+
+    pub(super) fn send_direct_file(
+        &mut self,
+        id: [u8; 16],
+        path: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self
+            .social
+            .direct
+            .chat
+            .as_mut()
+            .filter(|chat| chat.request.id == id)
+        else {
+            return;
+        };
+        if self.social.section != Section::ChatRequests {
+            return;
+        }
+        if !chat.busy
+            && chat
+                .snapshot
+                .as_ref()
+                .is_some_and(|chat| chat.ready && !chat.queued)
+        {
+            self.sync_secure_chat_inner(false, Some(path), window, cx);
+        } else {
+            chat.notice = Some("The chat is updating. Choose the file again when ready.");
+            cx.notify();
+        }
+    }
+
+    pub(super) fn direct_file_notice(&mut self, id: [u8; 16], notice: &'static str) {
+        if let Some(chat) = self
+            .social
+            .direct
+            .chat
+            .as_mut()
+            .filter(|chat| chat.request.id == id)
+        {
+            chat.notice = Some(notice);
+        }
+    }
+
+    fn sync_secure_chat_inner(
+        &mut self,
+        send: bool,
+        file: Option<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Screen::Friends(session) = &self.screen else {
             return;
         };
@@ -120,7 +174,7 @@ impl AuthView {
             return;
         };
         if chat.busy {
-            chat.refresh_queued |= !send;
+            chat.refresh_queued |= !send && file.is_none();
             return;
         }
         let text = if send {
@@ -146,7 +200,16 @@ impl AuthView {
         let owner = session.username.clone();
         let token = session.token.clone();
         let generation = self.social.generation;
+        let uploading = file.is_some();
         let task = self.runtime.spawn(async move {
+            let text = if let Some(file) = file {
+                let attachment = client
+                    .upload_attachment(&token, AttachmentScope::Direct(id), 0, &file)
+                    .await?;
+                Some(attachment.message()?)
+            } else {
+                text
+            };
             client
                 .sync_direct_chat(&owner, &token, &request, text)
                 .await
@@ -169,6 +232,9 @@ impl AuthView {
                         if send {
                             direct.message.update(cx, |field, cx| field.set_value("", window, cx));
                         }
+                    }
+                    _ if uploading => {
+                        chat.notice = Some("Couldn't send the file. Check access and the 8 MiB file limit.");
                     }
                     _ => {
                         chat.snapshot = None;
@@ -415,13 +481,17 @@ impl AuthView {
             .child(
                 div().flex().gap(px(4.)).children(
                     [
-                        ("Friends", DmPolicy::FriendsOnly),
-                        ("Allow requests", DmPolicy::AllowRequests),
-                        ("Nobody", DmPolicy::Nobody),
+                        ("dm-policy-friends", "Friends", DmPolicy::FriendsOnly),
+                        (
+                            "dm-policy-requests",
+                            "Allow requests",
+                            DmPolicy::AllowRequests,
+                        ),
+                        ("dm-policy-nobody", "Nobody", DmPolicy::Nobody),
                     ]
                     .into_iter()
-                    .map(|(label, policy)| {
-                        button(label, label, direct.busy || direct.policy == Some(policy)).on_click(
+                    .map(|(id, label, policy)| {
+                        button(id, label, direct.busy || direct.policy == Some(policy)).on_click(
                             cx.listener(move |view, _, window, cx| {
                                 view.direct_command(DirectAction::SetPolicy(policy), window, cx);
                             }),
@@ -590,8 +660,13 @@ impl AuthView {
                 let messages: Vec<_> = snapshot
                     .messages
                     .iter()
-                    .filter(|message| {
-                        search.is_empty() || message.text.to_lowercase().contains(&search)
+                    .enumerate()
+                    .filter(|(_, message)| {
+                        search.is_empty()
+                            || match Attachment::from_message(&message.text) {
+                                Some(file) => file.name.to_lowercase().contains(&search),
+                                None => message.text.to_lowercase().contains(&search),
+                            }
                     })
                     .collect();
                 div()
@@ -614,14 +689,19 @@ impl AuthView {
                     .when(!search.is_empty() && messages.is_empty(), |list| {
                         list.child("No matching messages.")
                     })
-                    .children(messages.into_iter().map(|message| {
+                    .children(messages.into_iter().map(|(index, message)| {
                         div()
                             .child(div().text_color(rgb(MUTED)).child(if message.mine {
                                 "You".to_owned()
                             } else {
                                 format!("@{}", chat.request.username)
                             }))
-                            .child(message.text.clone())
+                            .child(self.chat_message(
+                                index,
+                                &message.text,
+                                AttachmentScope::Direct(chat.request.id),
+                                cx,
+                            ))
                     }))
             }))
             .child(
@@ -638,6 +718,16 @@ impl AuthView {
                                 .rounded(px(8.))
                                 .w_full()
                                 .disabled(!ready || chat.busy),
+                        ),
+                    )
+                    .child(
+                        button("secure-chat-attach", "Attach file", !ready || chat.busy).on_click(
+                            cx.listener({
+                                let id = chat.request.id;
+                                move |view, _, window, cx| {
+                                    view.pick_chat_file(AttachmentScope::Direct(id), window, cx)
+                                }
+                            }),
                         ),
                     )
                     .child(button("secure-chat-send", "Send", send_disabled).on_click(

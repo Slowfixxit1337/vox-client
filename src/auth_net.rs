@@ -24,11 +24,13 @@ use windows::{
     core::PCWSTR,
 };
 
+mod attachments;
 mod community;
 mod devices;
 mod direct;
 mod social;
 mod subscriptions;
+pub(crate) use attachments::Attachment;
 pub(crate) use devices::mls::DirectChat;
 pub(crate) use devices::mls::group::GroupChat;
 pub use devices::{DeviceSnapshot, TrustState};

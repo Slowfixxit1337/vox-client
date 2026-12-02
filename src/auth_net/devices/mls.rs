@@ -125,7 +125,8 @@ impl Client {
             .build();
         let leader = owner.to_ascii_lowercase() < request.username.to_ascii_lowercase();
 
-        self.flush_direct(session, request.id, &mut state).await?;
+        self.flush_direct(session, request.id, &mut state, (&store, &name, &provider))
+            .await?;
         if state.pending.is_none() {
             for _ in 0..8 {
                 let DirectResult::RelayPackets(packets) = self
@@ -254,9 +255,8 @@ impl Client {
             state.pending = Some(Pending::new(encrypted, Some(text))?);
         }
         state.save(&store, &name, &provider)?;
-        if self.flush_direct(session, request.id, &mut state).await? {
-            state.save(&store, &name, &provider)?;
-        }
+        self.flush_direct(session, request.id, &mut state, (&store, &name, &provider))
+            .await?;
         Ok(DirectChat {
             ready: group.is_some(),
             queued: state.pending.is_some(),
@@ -269,29 +269,44 @@ impl Client {
         session: &str,
         chat: [u8; 16],
         state: &mut ChatState,
-    ) -> Result<bool> {
+        (store, name, provider): (&DeviceStore, &str, &OpenMlsRustCrypto),
+    ) -> Result<()> {
         let Some(pending) = &state.pending else {
-            return Ok(false);
+            return Ok(());
         };
-        let reply = self
-            .direct_request(
-                session,
-                DirectAction::Relay {
-                    id: chat,
-                    client_op_id: pending.operation,
-                    packet: pending.wire.clone(),
-                },
-            )
-            .await;
+        let is_attachment = pending
+            .text
+            .as_deref()
+            .and_then(crate::auth_net::Attachment::from_message)
+            .is_some();
+        let action = if is_attachment {
+            DirectAction::RelayAttachment {
+                id: chat,
+                object: pending.operation,
+                packet: pending.wire.clone(),
+            }
+        } else {
+            DirectAction::Relay {
+                id: chat,
+                client_op_id: pending.operation,
+                packet: pending.wire.clone(),
+            }
+        };
+        let reply = self.direct_request(session, action).await;
         match reply {
             Ok(DirectResult::RelayStored { .. }) => {
                 if let Some(text) = state.pending.take().and_then(|pending| pending.text) {
                     state.messages.push(DirectMessage { mine: true, text });
                 }
-                Ok(true)
+                state.save(store, name, provider)
+            }
+            Ok(_) if is_attachment => {
+                state.pending = None;
+                state.save(store, name, provider)?;
+                bail!("The server rejected the attachment");
             }
             Ok(_) => bail!("The server rejected the secure packet"),
-            Err(_) => Ok(false),
+            Err(_) => Ok(()),
         }
     }
 }
@@ -326,10 +341,18 @@ impl ChatState {
 
 impl Pending {
     fn new(message: MlsMessageOut, text: Option<String>) -> Result<Self> {
-        let mut operation = [0; 16];
-        SysRng
-            .try_fill_bytes(&mut operation)
-            .map_err(|_| anyhow!("Can't prepare secure packet"))?;
+        let operation = if let Some(attachment) = text
+            .as_deref()
+            .and_then(crate::auth_net::Attachment::from_message)
+        {
+            attachment.object
+        } else {
+            let mut operation = [0; 16];
+            SysRng
+                .try_fill_bytes(&mut operation)
+                .map_err(|_| anyhow!("Can't prepare secure packet"))?;
+            operation
+        };
         let wire = message.to_bytes()?;
         ensure!(wire.len() <= MAX_RELAY_PACKET, "Secure packet is too large");
         Ok(Self {

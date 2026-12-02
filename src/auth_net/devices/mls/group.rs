@@ -135,6 +135,20 @@ impl Client {
             .extend(std::mem::take(&mut state.keys));
         let group_id = GroupId::from_slice(&id);
         let mut group = MlsGroup::load(provider.storage(), &group_id)?;
+        if !is_owner && group.is_some() && !view.epoch_devices.contains(&identity.id) {
+            // A new invitation needs a fresh KeyPackage and a new history cursor.
+            // Keep the messages already decrypted during the previous membership.
+            provider
+                .storage()
+                .values
+                .write()
+                .map_err(|_| anyhow!("MLS storage unavailable"))?
+                .clear();
+            group = None;
+            state.cursor = 0;
+            state.pending = None;
+            state.package = None;
+        }
         let config = MlsGroupCreateConfig::builder()
             .ciphersuite(SUITE)
             .use_ratchet_tree_extension(true)
@@ -215,16 +229,32 @@ impl Client {
                 ready && !text.trim().is_empty() && text.len() <= TEXT_LIMIT,
                 "Wait for the current secure epoch"
             );
+            let attachment = crate::auth_net::Attachment::from_message(&text);
+            ensure!(
+                attachment
+                    .as_ref()
+                    .is_none_or(|file| file.epoch == view.epoch),
+                "The group epoch changed during upload"
+            );
             let group = group.as_mut().context("Missing local MLS group")?;
             let packet = group
                 .create_message(&provider, &identity, text.as_bytes())?
                 .to_bytes()?;
             state.pending = Some(Queued {
-                action: GroupAction::Send {
-                    id,
-                    operation: operation()?,
-                    epoch: view.epoch,
-                    packet,
+                action: if let Some(attachment) = attachment {
+                    GroupAction::SendAttachment {
+                        id,
+                        object: attachment.object,
+                        epoch: view.epoch,
+                        packet,
+                    }
+                } else {
+                    GroupAction::Send {
+                        id,
+                        operation: operation()?,
+                        epoch: view.epoch,
+                        packet,
+                    }
                 },
                 text: Some(text),
             });
@@ -429,6 +459,13 @@ impl Client {
                 state.pending = None;
                 state.save(store, name, provider)?;
                 bail!("Group membership changed. Refresh before retrying.");
+            }
+            GroupResult::Rejected(_)
+                if matches!(pending.action, GroupAction::SendAttachment { .. }) =>
+            {
+                state.pending = None;
+                state.save(store, name, provider)?;
+                bail!("The server rejected the attachment");
             }
             _ => bail!("The server denied the group packet"),
         }

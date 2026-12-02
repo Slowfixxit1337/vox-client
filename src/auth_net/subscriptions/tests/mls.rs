@@ -1,12 +1,447 @@
 use super::*;
-use crate::auth_net::devices::Identity;
+use crate::auth_net::{Attachment, devices::Identity};
 use anyhow::ensure;
 use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::*;
 use openmls_rust_crypto::OpenMlsRustCrypto;
+use vox_protocol::direct::{ATTACHMENT_BLOCK, AttachmentScope, GroupAction, GroupResult};
 use vox_protocol::direct::{Decision, DirectAction as Action, DirectResult as Reply, DmPolicy};
 
 const SUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519;
+
+#[tokio::test]
+#[ignore = "requires VOX_DESKTOP_FIXTURE and a fresh loopback VOX_DESKTOP_BOUND API"]
+async fn prepare_desktop_chat_fixture() -> anyhow::Result<()> {
+    let root = PathBuf::from(std::env::var("VOX_DESKTOP_FIXTURE")?);
+    let bound: SocketAddr = std::env::var("VOX_DESKTOP_BOUND")?.parse()?;
+    ensure!(
+        bound.ip().is_loopback(),
+        "Only a loopback fixture is supported"
+    );
+    let alice = client_at(&root, bound, "profile-a")?;
+    let bob = client_at(&root, bound, "profile-b")?;
+    let a = register(&alice, "Alice", &root.join("mail")).await?;
+    let b = register(&bob, "Bob", &root.join("mail")).await?;
+    let a_devices = alice.device_catalog("Alice", &a).await?;
+    let b_devices = bob.device_catalog("Bob", &b).await?;
+    bob.direct_request(&b, Action::SetPolicy(DmPolicy::AllowRequests))
+        .await?;
+    let request = Action::Request {
+        username: "Bob".into(),
+        client_op_id: [1; 16],
+    };
+    let Reply::Updated(pending) = alice.direct_request(&a, request.clone()).await? else {
+        anyhow::bail!("missing request");
+    };
+    let Reply::Updated(b_request) = bob
+        .direct_request(
+            &b,
+            Action::Resolve {
+                id: pending.id,
+                decision: Decision::Accept,
+            },
+        )
+        .await?
+    else {
+        anyhow::bail!("missing accepted request");
+    };
+    let Reply::Updated(a_request) = alice.direct_request(&a, request).await? else {
+        anyhow::bail!("missing accepted request");
+    };
+    alice
+        .peer_devices(
+            "Alice",
+            &a,
+            &a_request,
+            Some(&b_devices.entries[0].fingerprint),
+        )
+        .await?;
+    bob.peer_devices(
+        "Bob",
+        &b,
+        &b_request,
+        Some(&a_devices.entries[0].fingerprint),
+    )
+    .await?;
+    bob.sync_direct_chat("Bob", &b, &b_request, None).await?;
+    alice
+        .sync_direct_chat("Alice", &a, &a_request, None)
+        .await?;
+    bob.sync_direct_chat("Bob", &b, &b_request, None).await?;
+    alice
+        .sync_direct_chat(
+            "Alice",
+            &a,
+            &a_request,
+            Some("**Desktop direct Markdown** and `inline code`".into()),
+        )
+        .await?;
+    bob.sync_direct_chat("Bob", &b, &b_request, None).await?;
+    let GroupResult::Opened(group) = alice
+        .group_request(
+            &a,
+            GroupAction::Create {
+                title: "Desktop acceptance".into(),
+                operation: [2; 16],
+            },
+        )
+        .await?
+    else {
+        anyhow::bail!("missing group");
+    };
+    let id = group.listing.id;
+    alice
+        .group_request(
+            &a,
+            GroupAction::Invite {
+                id,
+                username: "Bob".into(),
+            },
+        )
+        .await?;
+    bob.group_request(&b, GroupAction::Answer { id, accept: true })
+        .await?;
+    alice
+        .verify_group_device("Alice", &a, id, &b_devices.entries[0].fingerprint)
+        .await?;
+    bob.verify_group_device("Bob", &b, id, &a_devices.entries[0].fingerprint)
+        .await?;
+    bob.sync_group_chat("Bob", &b, id, None).await?;
+    alice
+        .sync_group_chat(
+            "Alice",
+            &a,
+            id,
+            Some("**Desktop group Markdown** and `inline code`".into()),
+        )
+        .await?;
+    bob.sync_group_chat("Bob", &b, id, None).await?;
+    fs::write(root.join("lab-audio.wav"), wav_fixture())?;
+    fs::write(
+        root.join("lab-photo.png"),
+        hex::decode(concat!(
+            "89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c02",
+            "0000000b4944415478da6364f80f00010501012718e3660000000049454e44ae426082",
+        ))?,
+    )?;
+    alice.remember_session(&a)?;
+    bob.remember_session(&b)?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires VOX_TEST_EVENTS_API and VOX_TEST_EVENTS_TLS"]
+async fn wss_group_chat_rekeys_and_reinvites() -> anyhow::Result<()> {
+    let (root, binary, bound, mut api) = fixture().await?;
+    let alice = client_at(root.path(), bound, "group-alice")?;
+    let bob = client_at(root.path(), bound, "group-bob")?;
+    let carol = client_at(root.path(), bound, "group-carol")?;
+    let mail = root.path().join("mail");
+    let a = register(&alice, "Alice", &mail).await?;
+    let b = register(&bob, "Bob", &mail).await?;
+    let c = register(&carol, "Carol", &mail).await?;
+    let alice_devices = alice.device_catalog("Alice", &a).await?;
+    let GroupResult::Opened(created) = alice
+        .group_request(
+            &a,
+            GroupAction::Create {
+                title: "Test group".into(),
+                operation: [1; 16],
+            },
+        )
+        .await?
+    else {
+        anyhow::bail!("group creation failed");
+    };
+    let id = created.listing.id;
+    let scope = AttachmentScope::Group(id);
+    let wave = wav_fixture();
+    let audio_path = root.path().join("group-sample.wav");
+    fs::write(&audio_path, &wave)?;
+    let mut group_file = None;
+    for (index, (client, username, session)) in [(&bob, "Bob", &b), (&carol, "Carol", &c)]
+        .into_iter()
+        .enumerate()
+    {
+        let devices = client.device_catalog(username, session).await?;
+        client
+            .direct_request(session, Action::SetPolicy(DmPolicy::AllowRequests))
+            .await?;
+        let Reply::Updated(request) = alice
+            .direct_request(
+                &a,
+                Action::Request {
+                    username: username.into(),
+                    client_op_id: [index as u8 + 2; 16],
+                },
+            )
+            .await?
+        else {
+            anyhow::bail!("chat request failed for {username}");
+        };
+        assert!(matches!(
+            client
+                .direct_request(
+                    session,
+                    Action::Resolve {
+                        id: request.id,
+                        decision: Decision::Accept,
+                    }
+                )
+                .await?,
+            Reply::Updated(_)
+        ));
+        assert_eq!(
+            alice
+                .group_request(
+                    &a,
+                    GroupAction::Invite {
+                        id,
+                        username: username.into()
+                    }
+                )
+                .await?,
+            GroupResult::Updated
+        );
+        assert!(matches!(
+            client
+                .group_request(session, GroupAction::Open { id })
+                .await?,
+            GroupResult::Rejected(_)
+        ));
+        assert_eq!(
+            client
+                .group_request(session, GroupAction::Answer { id, accept: true })
+                .await?,
+            GroupResult::Updated
+        );
+        client
+            .verify_group_device(username, session, id, &alice_devices.entries[0].fingerprint)
+            .await?;
+        alice
+            .verify_group_device("Alice", &a, id, &devices.entries[0].fingerprint)
+            .await?;
+        assert!(
+            !client
+                .sync_group_chat(username, session, id, None)
+                .await?
+                .ready
+        );
+        let committed = alice.sync_group_chat("Alice", &a, id, None).await?;
+        assert!(committed.ready);
+        assert_eq!(committed.view.epoch, created.epoch + index as u64 + 1);
+        let joined = client.sync_group_chat(username, session, id, None).await?;
+        assert!(joined.ready && joined.messages.is_empty());
+        let text = format!("welcome, {username}");
+        assert!(
+            alice
+                .sync_group_chat("Alice", &a, id, Some(text.clone()))
+                .await?
+                .ready
+        );
+        let received = client.sync_group_chat(username, session, id, None).await?;
+        assert_eq!(received.messages.len(), 1);
+        assert_eq!(received.messages[0].text, text);
+        if username == "Bob" {
+            let file = alice
+                .upload_attachment(&a, scope, committed.view.epoch, &audio_path)
+                .await?;
+            assert!(
+                bob.download_attachment(&b, scope, &file, &root.path().join("before-publish.wav"))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                alice
+                    .sync_group_chat("Alice", &a, id, Some(file.message()?))
+                    .await?
+                    .ready
+            );
+            let opened = bob.sync_group_chat("Bob", &b, id, None).await?;
+            let attachment = Attachment::from_message(
+                &opened
+                    .messages
+                    .last()
+                    .context("missing attachment message")?
+                    .text,
+            )
+            .context("missing file descriptor")?;
+            assert_eq!(attachment.name, "group-sample.wav");
+            let destination = root.path().join("received.wav");
+            bob.download_attachment(&b, scope, &attachment, &destination)
+                .await?;
+            assert_eq!(fs::read(destination)?, wave);
+            let blob = root
+                .path()
+                .join("accounts.sqlite.attachments")
+                .join(format!("{}-0", hex::encode(attachment.object)));
+            let mut ciphertext = fs::read(&blob)?;
+            assert_ne!(ciphertext[..ATTACHMENT_BLOCK], wave[..ATTACHMENT_BLOCK]);
+            ciphertext[0] ^= 1;
+            fs::write(&blob, &ciphertext)?;
+            let tampered_path = root.path().join("tampered.wav");
+            assert!(
+                bob.download_attachment(&b, scope, &attachment, &tampered_path)
+                    .await
+                    .is_err()
+            );
+            assert!(!tampered_path.exists());
+            ciphertext[0] ^= 1;
+            fs::write(&blob, &ciphertext)?;
+            group_file = Some(attachment);
+        } else {
+            let file = group_file.as_ref().context("missing fixture attachment")?;
+            assert!(
+                carol
+                    .download_attachment(&c, scope, file, &root.path().join("prejoin.wav"))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    let previous = bob
+        .sync_group_chat("Bob", &b, id, Some("from Bob".into()))
+        .await?;
+    assert!(previous.ready);
+    assert_eq!(
+        alice
+            .sync_group_chat("Alice", &a, id, None)
+            .await?
+            .messages
+            .last()
+            .unwrap()
+            .text,
+        "from Bob"
+    );
+    assert_eq!(
+        alice
+            .group_request(
+                &a,
+                GroupAction::Remove {
+                    id,
+                    username: "Bob".into()
+                }
+            )
+            .await?,
+        GroupResult::Updated
+    );
+    assert!(matches!(
+        bob.group_request(&b, GroupAction::History { id, after: 0 })
+            .await?,
+        GroupResult::Rejected(_)
+    ));
+    assert!(matches!(
+        bob.group_request(
+            &b,
+            GroupAction::Send {
+                id,
+                epoch: previous.view.epoch,
+                operation: [4; 16],
+                packet: vec![1],
+            }
+        )
+        .await?,
+        GroupResult::Rejected(_)
+    ));
+    assert!(
+        bob.sync_group_chat("Bob", &b, id, Some("must fail".into()))
+            .await
+            .is_err()
+    );
+    let file = group_file.context("missing group file")?;
+    assert!(
+        bob.download_attachment(&b, scope, &file, &root.path().join("removed.wav"))
+            .await
+            .is_err()
+    );
+    let invite_bob = GroupAction::Invite {
+        id,
+        username: "Bob".into(),
+    };
+    let accept_bob = GroupAction::Answer { id, accept: true };
+    assert_eq!(
+        alice.group_request(&a, invite_bob).await?,
+        GroupResult::Updated
+    );
+    assert_eq!(
+        bob.group_request(&b, accept_bob.clone()).await?,
+        GroupResult::RekeyRequired
+    );
+    let rekeyed = alice
+        .sync_group_chat("Alice", &a, id, Some("while Bob is absent".into()))
+        .await?;
+    assert!(rekeyed.ready);
+    assert_eq!(rekeyed.view.epoch, previous.view.epoch + 1);
+    let orphan = root
+        .path()
+        .join("accounts.sqlite.attachments")
+        .join(format!("{}-0", hex::encode([0; 16])));
+    fs::write(&orphan, b"synthetic untracked block")?;
+    api.stop()?;
+    let _api = Api::start(&binary, root.path(), bound).await?;
+    assert!(
+        !orphan.exists(),
+        "API restart should reclaim untracked blocks"
+    );
+    let carol = client_at(root.path(), bound, "group-carol")?;
+    let restored = carol.sync_group_chat("Carol", &c, id, None).await?;
+    assert!(restored.ready);
+    assert_eq!(
+        restored.messages.last().unwrap().text,
+        "while Bob is absent"
+    );
+
+    assert_eq!(
+        bob.group_request(&b, accept_bob).await?,
+        GroupResult::Updated
+    );
+    assert!(!bob.sync_group_chat("Bob", &b, id, None).await?.ready);
+    let rejoined = alice
+        .sync_group_chat("Alice", &a, id, Some("welcome back".into()))
+        .await?;
+    assert!(rejoined.ready);
+    assert_eq!(rejoined.view.epoch, rekeyed.view.epoch + 1);
+    let received = bob.sync_group_chat("Bob", &b, id, None).await?;
+    assert!(received.ready);
+    assert!(
+        bob.download_attachment(
+            &b,
+            scope,
+            &file,
+            &root.path().join("previous-membership.wav")
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(received.messages.last().unwrap().text, "welcome back");
+    assert!(
+        received
+            .messages
+            .iter()
+            .all(|message| message.text != "while Bob is absent")
+    );
+    Ok(())
+}
+
+fn wav_fixture() -> Vec<u8> {
+    let size = ATTACHMENT_BLOCK as u32 + 8;
+    let mut audio = Vec::new();
+    audio.extend(b"RIFF");
+    audio.extend((size + 36).to_le_bytes());
+    audio.extend(b"WAVEfmt ");
+    audio.extend(16_u32.to_le_bytes());
+    audio.extend(1_u16.to_le_bytes());
+    audio.extend(1_u16.to_le_bytes());
+    audio.extend(8000_u32.to_le_bytes());
+    audio.extend(8000_u32.to_le_bytes());
+    audio.extend(1_u16.to_le_bytes());
+    audio.extend(8_u16.to_le_bytes());
+    audio.extend(b"data");
+    audio.extend(size.to_le_bytes());
+    audio.resize(audio.len() + size as usize, 128);
+    audio
+}
 
 fn credential(identity: &Identity) -> CredentialWithKey {
     CredentialWithKey {
@@ -374,7 +809,7 @@ async fn wss_direct_chat_reopens_and_keeps_mls_state() -> anyhow::Result<()> {
             .ready
     );
 
-    let secret = "first encrypted Vox message";
+    let secret = "**First encrypted Vox message** with `inline code`";
     let sent = alice
         .sync_direct_chat("Alice", &a, &a_request, Some(secret.into()))
         .await?;
@@ -416,12 +851,46 @@ async fn wss_direct_chat_reopens_and_keeps_mls_state() -> anyhow::Result<()> {
     assert_eq!(reopened.messages.len(), 2);
     assert_eq!(reopened.messages[1].text, answer);
 
+    let scope = AttachmentScope::Direct(a_request.id);
+    let picture = hex::decode(concat!(
+        "89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c02",
+        "0000000b4944415478da6364f80f00010501012718e3660000000049454e44ae426082",
+    ))?;
+    let source = root.path().join("sample.png");
+    fs::write(&source, &picture)?;
+    let sent_file = alice.upload_attachment(&a, scope, 0, &source).await?;
+    let published = alice
+        .sync_direct_chat("Alice", &a, &a_request, Some(sent_file.message()?))
+        .await?;
+    assert!(!published.queued);
+    let received = bob.sync_direct_chat("Bob", &b, &b_request, None).await?;
+    let received_file = Attachment::from_message(
+        &received
+            .messages
+            .last()
+            .context("missing photo message")?
+            .text,
+    )
+    .context("missing photo descriptor")?;
+    assert_eq!(received_file.name, "sample.png");
+    let saved = root.path().join("received.png");
+    bob.download_attachment(&b, scope, &received_file, &saved)
+        .await?;
+    assert_eq!(fs::read(saved)?, picture);
+
     let bob_other = client_at(root.path(), bound, "bob-chat-other")?;
     let other_session = sign_in(&bob_other, "Bob").await?;
     let catalog = bob_other.device_catalog("Bob", &other_session).await?;
     bob_other
         .revoke_device("Bob", &other_session, b_devices.entries[0].id)
         .await?;
+    let denied_path = root.path().join("revoked.png");
+    assert!(
+        bob.download_attachment(&b, scope, &received_file, &denied_path)
+            .await
+            .is_err()
+    );
+    assert!(!denied_path.exists());
     let current = catalog
         .entries
         .iter()

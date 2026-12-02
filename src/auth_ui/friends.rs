@@ -1,5 +1,7 @@
 use super::*;
+use crate::auth_net::Attachment;
 use gpui_kit::base::Button;
+use gpui_kit::component::text::{MarkdownExtensions, TextView};
 mod community;
 mod direct;
 mod groups;
@@ -7,6 +9,7 @@ mod presence;
 mod privacy;
 use presence::PresenceView;
 use rand::{TryRng, rngs::SysRng};
+use vox_protocol::direct::AttachmentScope;
 use vox_protocol::social::{
     Contact, Relationship, Resolution, SocialAction, SocialError, SocialResult,
 };
@@ -14,6 +17,137 @@ use vox_protocol::social::{
 const SURFACE: u32 = 0x0a0a0a;
 const PANEL: u32 = 0x141414;
 const LINE: u32 = 0x2a2a2a;
+
+fn chat_markdown(id: (&'static str, usize), text: &str) -> TextView {
+    TextView::markdown(id, text.to_owned())
+        .markdown_extensions(MarkdownExtensions::default().raw_html(false))
+        .inline_code_style(gpui_kit::StyleRefinement::default().bg(rgb(FIELD)))
+        .scrollable(false)
+        .image_source(|_| gpui_kit::ImageSource::Custom(std::sync::Arc::new(|_, _| None)))
+        .link(|link, _| {
+            (link.url.starts_with("https://") || link.url.starts_with("http://"))
+                .then(|| link.clone())
+        })
+}
+
+impl AuthView {
+    fn chat_message(
+        &self,
+        index: usize,
+        text: &str,
+        scope: AttachmentScope,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(file) = Attachment::from_message(text) else {
+            let id = match scope {
+                AttachmentScope::Direct(_) => "direct-message",
+                AttachmentScope::Group(_) => "group-message",
+            };
+            let text = if text.starts_with('\0') {
+                "Unsupported message"
+            } else {
+                text
+            };
+            return chat_markdown((id, index), text).into_any_element();
+        };
+        let message = text.to_owned();
+        div()
+            .flex()
+            .gap(px(8.))
+            .items_center()
+            .child(
+                div()
+                    .truncate()
+                    .child(format!("{} · {} bytes", file.name, file.size)),
+            )
+            .child(
+                button(("download-file", index), "Save file", false).on_click(cx.listener(
+                    move |view, _, window, cx| {
+                        if let Some(file) = Attachment::from_message(&message) {
+                            view.save_chat_file(scope, file, window, cx);
+                        }
+                    },
+                )),
+            )
+            .into_any_element()
+    }
+
+    fn pick_chat_file(
+        &mut self,
+        scope: AttachmentScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let result = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose a file up to 8 MiB".into()),
+        });
+        let generation = self.social.generation;
+        cx.spawn_in(window, async move |view, cx| {
+            let Ok(Ok(Some(paths))) = result.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = view.update_in(cx, |view, window, cx| {
+                if view.social.generation == generation {
+                    match scope {
+                        AttachmentScope::Direct(id) => view.send_direct_file(id, path, window, cx),
+                        AttachmentScope::Group(id) => view.send_group_file(id, path, window, cx),
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn save_chat_file(
+        &mut self,
+        scope: AttachmentScope,
+        file: Attachment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Screen::Friends(session) = &self.screen else {
+            return;
+        };
+        let token = session.token.clone();
+        let client = self.client.clone();
+        let runtime = self.runtime.clone();
+        let generation = self.social.generation;
+        let result = cx.prompt_for_new_path(std::path::Path::new(""), Some(&file.name));
+        cx.spawn_in(window, async move |view, cx| {
+            let Ok(Ok(Some(path))) = result.await else {
+                return;
+            };
+            let saved = runtime
+                .spawn(async move {
+                    client
+                        .download_attachment(&token, scope, &file, &path)
+                        .await
+                })
+                .await;
+            let notice = if matches!(saved, Ok(Ok(()))) {
+                "File saved."
+            } else {
+                "Couldn't save the file. Check access and choose a new destination."
+            };
+            let _ = view.update_in(cx, |view, _, cx| {
+                if view.social.generation == generation {
+                    match scope {
+                        AttachmentScope::Direct(id) => view.direct_file_notice(id, notice),
+                        AttachmentScope::Group(id) => view.group_file_notice(id, notice),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+}
 
 const HOME: &[u8] = include_bytes!("../../assets/friends/home.svg");
 const FRIENDS: &[u8] = include_bytes!("../../assets/friends/friends.svg");

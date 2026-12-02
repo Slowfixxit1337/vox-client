@@ -23,6 +23,7 @@ pub(super) struct GroupPanel {
 enum Job {
     Control(GroupAction),
     Sync(Id, Option<String>),
+    Upload(Id, u64, std::path::PathBuf),
     Verify(Id, String),
 }
 
@@ -142,6 +143,47 @@ impl AuthView {
         self.group_job(Job::Sync(chat.view.listing.id, Some(message)), window, cx);
     }
 
+    pub(super) fn send_group_file(
+        &mut self,
+        id: Id,
+        path: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = &mut self.social.groups;
+        if self.social.section != Section::Groups
+            || panel
+                .selected
+                .as_ref()
+                .is_none_or(|group| group.listing.id != id)
+        {
+            return;
+        }
+        if !panel.busy
+            && let Some(epoch) = panel
+                .history
+                .as_ref()
+                .filter(|chat| chat.ready)
+                .map(|chat| chat.view.epoch)
+        {
+            self.group_job(Job::Upload(id, epoch, path), window, cx);
+        } else {
+            panel.notice = Some("The group is updating. Choose the file again when ready.");
+            cx.notify();
+        }
+    }
+
+    pub(super) fn group_file_notice(&mut self, id: Id, notice: &'static str) {
+        let panel = &mut self.social.groups;
+        if panel
+            .selected
+            .as_ref()
+            .is_some_and(|group| group.listing.id == id)
+        {
+            panel.notice = Some(notice);
+        }
+    }
+
     fn group_job(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
         let Screen::Friends(session) = &self.screen else {
             return;
@@ -154,6 +196,7 @@ impl AuthView {
         panel.notice = None;
         let sending = matches!(job, Job::Sync(_, Some(_)));
         let syncing = matches!(job, Job::Sync(..));
+        let uploading = matches!(job, Job::Upload(..));
         let client = self.client.clone();
         let owner = session.username.clone();
         let token = session.token.clone();
@@ -165,6 +208,16 @@ impl AuthView {
                 }
                 Job::Sync(id, text) => {
                     JobResult::Synced(client.sync_group_chat(&owner, &token, id, text).await?)
+                }
+                Job::Upload(id, epoch, path) => {
+                    let file = client
+                        .upload_attachment(&token, AttachmentScope::Group(id), epoch, &path)
+                        .await?;
+                    JobResult::Synced(
+                        client
+                            .sync_group_chat(&owner, &token, id, Some(file.message()?))
+                            .await?,
+                    )
                 }
                 Job::Verify(id, fingerprint) => {
                     client
@@ -237,11 +290,18 @@ impl AuthView {
                         panel.notice = Some(social_error(error));
                         None
                     }
+                    Ok(Ok(JobResult::Control(GroupResult::RekeyRequired))) => {
+                        panel.notice =
+                            Some("Wait for the owner to refresh the group, then accept again.");
+                        None
+                    }
                     _ => {
                         if syncing {
                             panel.history = None;
                         }
-                        panel.notice = Some(if syncing {
+                        panel.notice = Some(if uploading {
+                            "Couldn't send the file. Check access and the 8 MiB file limit."
+                        } else if syncing {
                             "Couldn't sync the group. Verify the required devices and refresh."
                         } else {
                             "The group operation could not be completed."
@@ -485,17 +545,27 @@ impl AuthView {
                     .when(!ready, |body| {
                         body.child("Waiting for the current secure epoch.")
                     })
-                    .children(panel.history.iter().flat_map(|chat| &chat.messages).map(
-                        |message| {
-                            div()
-                                .child(div().text_color(rgb(MUTED)).child(if message.mine {
-                                    "You"
-                                } else {
-                                    "Group member"
-                                }))
-                                .child(message.text.clone())
-                        },
-                    )),
+                    .children(
+                        panel
+                            .history
+                            .iter()
+                            .flat_map(|chat| &chat.messages)
+                            .enumerate()
+                            .map(|(index, message)| {
+                                div()
+                                    .child(div().text_color(rgb(MUTED)).child(if message.mine {
+                                        "You"
+                                    } else {
+                                        "Group member"
+                                    }))
+                                    .child(self.chat_message(
+                                        index,
+                                        &message.text,
+                                        AttachmentScope::Group(group.listing.id),
+                                        cx,
+                                    ))
+                            }),
+                    ),
             )
             .child(
                 div()
@@ -510,6 +580,16 @@ impl AuthView {
                                 .rounded(px(8.))
                                 .w_full()
                                 .disabled(!ready || panel.busy),
+                        ),
+                    )
+                    .child(
+                        button("group-attach", "Attach file", panel.busy || !ready).on_click(
+                            cx.listener({
+                                let id = group.listing.id;
+                                move |view, _, window, cx| {
+                                    view.pick_chat_file(AttachmentScope::Group(id), window, cx)
+                                }
+                            }),
                         ),
                     )
                     .child(button("group-send", "Send", panel.busy || !ready).on_click(
