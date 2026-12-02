@@ -226,12 +226,24 @@ impl VoiceEpoch {
 }
 
 #[cfg(all(windows, feature = "webrtc"))]
-pub struct VoiceFrameProtection(std::sync::Arc<std::sync::Mutex<VoiceEpoch>>);
+pub struct VoiceFrameProtection(std::sync::Arc<std::sync::Mutex<Option<VoiceEpoch>>>);
 
 #[cfg(all(windows, feature = "webrtc"))]
 impl VoiceFrameProtection {
     pub fn new(epoch: VoiceEpoch) -> Self {
-        Self(std::sync::Arc::new(std::sync::Mutex::new(epoch)))
+        Self(std::sync::Arc::new(std::sync::Mutex::new(Some(epoch))))
+    }
+
+    pub fn pending() -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(None)))
+    }
+
+    pub fn replace_epoch(&self, epoch: VoiceEpoch) -> Result<()> {
+        *self
+            .0
+            .lock()
+            .map_err(|_| anyhow!("Voice key state unavailable"))? = Some(epoch);
+        Ok(())
     }
 
     /// Call before setting the local description or enabling the audio track.
@@ -240,7 +252,7 @@ impl VoiceFrameProtection {
         ensure!(
             libwebrtc::native::frame_cryptor::install_audio_sender_transform(
                 sender,
-                move |frame| { epoch.lock().ok()?.sender.seal(b"", frame).ok() }
+                move |frame| { epoch.lock().ok()?.as_mut()?.sender.seal(b"", frame).ok() }
             ),
             "Could not install the SFrame audio sender"
         );
@@ -261,6 +273,7 @@ impl VoiceFrameProtection {
                     epoch
                         .lock()
                         .ok()?
+                        .as_mut()?
                         .receivers
                         .get_mut(&leaf)?
                         .open(b"", frame)

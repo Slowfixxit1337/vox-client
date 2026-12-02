@@ -41,10 +41,10 @@ enum Input {
     Mic(PlatformAudio),
 }
 
-struct PlatformAudio(PeerConnectionFactory);
+pub(crate) struct PlatformAudio(PeerConnectionFactory);
 
 impl PlatformAudio {
-    fn prepare(factory: &PeerConnectionFactory) -> Result<Self> {
+    pub(crate) fn prepare(factory: &PeerConnectionFactory) -> Result<Self> {
         ensure!(
             factory.acquire_platform_adm(),
             "Windows audio devices are unavailable"
@@ -55,9 +55,19 @@ impl PlatformAudio {
         Ok(audio)
     }
 
-    fn enable(&self) {
+    pub(crate) fn enable(&self) {
         self.0.set_adm_playout_enabled(true);
         self.0.set_adm_recording_enabled(true);
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn set_recording(&self, enabled: bool) {
+        self.0.set_adm_recording_enabled(enabled);
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn start_playout(&self) {
+        self.0.set_adm_playout_enabled(true);
     }
 }
 

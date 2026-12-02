@@ -14,6 +14,8 @@ use vox_protocol::direct::{DirectAction, DirectRequest, DirectResult, RequestSta
 use zeroize::Zeroizing;
 
 pub(super) mod mls;
+#[cfg(feature = "webrtc")]
+pub(super) mod voice;
 
 const IDENTITY_SIZE: usize = 48;
 const MAX_LOCAL_BLOB: usize = 16 * 1024;

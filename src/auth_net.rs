@@ -34,6 +34,8 @@ mod subscriptions;
 pub(crate) use attachments::Attachment;
 pub(crate) use devices::mls::DirectChat;
 pub(crate) use devices::mls::group::GroupChat;
+#[cfg(feature = "webrtc")]
+pub(crate) use devices::voice::VoiceStatus;
 pub use devices::{DeviceSnapshot, TrustState};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(15);

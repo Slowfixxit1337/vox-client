@@ -41,6 +41,25 @@ pub(super) struct Communities {
     rules: Entity<InputState>,
     target: Entity<InputState>,
     _enter: Subscription,
+    #[cfg(feature = "webrtc")]
+    voice: Option<VoiceUi>,
+    #[cfg(feature = "webrtc")]
+    voice_revision: u64,
+}
+
+#[cfg(feature = "webrtc")]
+struct VoiceUi {
+    name: String,
+    status: crate::auth_net::VoiceStatus,
+    abort: tokio::task::AbortHandle,
+    muted: tokio::sync::watch::Sender<bool>,
+}
+
+#[cfg(feature = "webrtc")]
+impl Drop for VoiceUi {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
 }
 
 impl Communities {
@@ -69,11 +88,20 @@ impl Communities {
             rules: cx.new(|cx| InputState::new(window, cx).placeholder("Community rules")),
             target: cx.new(|cx| InputState::new(window, cx).placeholder("Member's @username")),
             _enter: enter,
+            #[cfg(feature = "webrtc")]
+            voice: None,
+            #[cfg(feature = "webrtc")]
+            voice_revision: 0,
         }
     }
 
     pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<AuthView>) {
         self.state = State::default();
+        #[cfg(feature = "webrtc")]
+        {
+            self.voice = None;
+            self.voice_revision += 1;
+        }
         for field in [
             &self.name,
             &self.invite,
@@ -123,6 +151,127 @@ fn switch_channel(
 }
 
 impl AuthView {
+    #[cfg(feature = "webrtc")]
+    fn join_community_voice(
+        &mut self,
+        channel: ChannelId,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::auth_net::VoiceStatus;
+        let Screen::Friends(session) = &self.screen else {
+            return;
+        };
+        let owner = session.username.clone();
+        let token = zeroize::Zeroizing::new(session.token.clone());
+        let community = &mut self.social.community;
+        community.voice = None;
+        community.state.problem = None;
+        community.voice_revision += 1;
+        let revision = community.voice_revision;
+        let client = self.client.clone();
+        let (status, mut updates) = tokio::sync::watch::channel(VoiceStatus::Connecting);
+        let (muted, mute_updates) = tokio::sync::watch::channel(false);
+        let mut task = self.runtime.spawn(async move {
+            client
+                .run_voice(&owner, &token, channel, status, mute_updates)
+                .await
+        });
+        community.voice = Some(VoiceUi {
+            name,
+            status: VoiceStatus::Connecting,
+            abort: task.abort_handle(),
+            muted,
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut task => {
+                        let _ = view.update_in(cx, |view, _, cx| {
+                            let community = &mut view.social.community;
+                            if community.voice_revision == revision {
+                                community.voice = None;
+                                if !matches!(result, Ok(Ok(()))) {
+                                    community.state.problem = Some("Voice disconnected. Check channel access and verify the devices of the other participants.");
+                                }
+                                cx.notify();
+                            }
+                        });
+                        break;
+                    }
+                    Ok(()) = updates.changed() => {
+                        let next = *updates.borrow_and_update();
+                        let _ = view.update_in(cx, |view, _, cx| {
+                            let community = &mut view.social.community;
+                            if community.voice_revision == revision && let Some(voice) = &mut community.voice {
+                                voice.status = next;
+                                cx.notify();
+                            }
+                        });
+                    }
+                }
+            }
+        }).detach();
+        cx.notify();
+    }
+
+    fn community_voice_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        #[cfg(feature = "webrtc")]
+        {
+            use crate::auth_net::VoiceStatus;
+            let voice = self.social.community.voice.as_ref()?;
+            let status = match voice.status {
+                VoiceStatus::Connecting => "Connecting",
+                VoiceStatus::WaitingForKeys => "Securing audio",
+                VoiceStatus::Connected { .. } => "Connected",
+                VoiceStatus::Reconnecting => "Reconnecting",
+            };
+            Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(format!("{} · {}", voice.name, status))
+                    .child(
+                        button(
+                            "mute-community-voice",
+                            if *voice.muted.borrow() {
+                                "Unmute"
+                            } else {
+                                "Mute"
+                            },
+                            false,
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if let Some(voice) = &view.social.community.voice {
+                                let muted = *voice.muted.borrow();
+                                voice.muted.send_replace(!muted);
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .child(
+                        button("leave-community-voice", "Leave voice", false).on_click(
+                            cx.listener(|view, _, _, cx| {
+                                let community = &mut view.social.community;
+                                community.voice_revision += 1;
+                                community.voice = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .into_any_element(),
+            )
+        }
+        #[cfg(not(feature = "webrtc"))]
+        {
+            let _ = cx;
+            None
+        }
+    }
+
     fn open_linked_channel(
         &mut self,
         community: CommunityId,
@@ -526,6 +675,7 @@ impl AuthView {
             .flex_1()
             .min_h_0()
             .gap(px(6.))
+            .children(self.community_voice_panel(cx))
             .children(
                 state
                     .problem
@@ -731,6 +881,9 @@ impl AuthView {
                 .overflow_y_scroll()
                 .children(view.channels.iter().map(|channel| {
                     let selected = channel.id;
+                    let is_voice = channel.kind == ChannelKind::Voice;
+                    #[cfg(feature = "webrtc")]
+                    let name = channel.name.clone();
                     let label = if channel.kind == ChannelKind::Text {
                         "#"
                     } else {
@@ -739,10 +892,16 @@ impl AuthView {
                     button(
                         format!("channel-{}", hex::encode(selected)),
                         label,
-                        state.busy || channel.kind == ChannelKind::Voice,
+                        state.busy
+                            || (is_voice && (!cfg!(feature = "webrtc") || !view.rules_accepted)),
                     )
                     .child(channel.name.clone())
                     .on_click(cx.listener(move |view, _, window, cx| {
+                        if is_voice {
+                            #[cfg(feature = "webrtc")]
+                            view.join_community_voice(selected, name.clone(), window, cx);
+                            return;
+                        }
                         let community = &mut view.social.community;
                         switch_channel(
                             &mut community.state,

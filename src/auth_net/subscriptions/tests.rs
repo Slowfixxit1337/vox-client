@@ -18,6 +18,210 @@ use vox_protocol::{
 
 mod mls;
 
+#[cfg(feature = "webrtc")]
+#[tokio::test]
+#[ignore = "requires Windows audio endpoints, VOX_TEST_EVENTS_API, VOX_TEST_EVENTS_TLS and a local SFU binary"]
+async fn wss_product_voice_three_devices_rotate_after_revocation() -> Result<()> {
+    use crate::auth_net::VoiceStatus;
+    use vox_protocol::community::{ChannelKind, CommunityAction, CommunityResult};
+    use vox_protocol::direct::{Decision, DirectAction, DirectResult, DmPolicy};
+
+    let (root, binary, bound, mut api) = fixture().await?;
+    api.stop()?;
+    let sfu_binary = binary.with_file_name("vox-sfu.exe");
+    ensure!(sfu_binary.is_file(), "Build vox-sfu beside vox-api");
+    let control = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let port = std::net::UdpSocket::bind("0.0.0.0:0")?.local_addr()?.port();
+    let host = std::env::var("VOX_TEST_VOICE_UDP_IP").unwrap_or_else(|_| "127.0.0.1".into());
+    let advertised = SocketAddr::new(host.parse()?, port);
+    fs::write(root.path().join("sfu.key"), "31".repeat(32))?;
+    fs::write(
+        root.path().join("sfu.toml"),
+        format!(
+            "control_bind = \"{control}\"\nudp_bind = \"0.0.0.0:{port}\"\nadvertised_udp = \"{advertised}\"\ncontrol_key_file = \"sfu.key\"\n"
+        ),
+    )?;
+    let api_config = root.path().join("api.toml");
+    let config = fs::read_to_string(&api_config)?;
+    fs::write(
+        &api_config,
+        format!(
+            "voice_url = \"wss://{bound}/v1/voice\"\nsfu_control = \"{control}\"\nsfu_control_key_file = \"sfu.key\"\n{config}"
+        ),
+    )?;
+    let _worker = Api(Command::new(sfu_binary)
+        .current_dir(root.path())
+        .args(["--config", "sfu.toml"])
+        .spawn()?);
+    let _api = Api::start(&binary, root.path(), bound).await?;
+    let owner = client_at(root.path(), bound, "voice-owner")?;
+    let username = "Owner";
+    let session = register(&owner, username, &root.path().join("mail")).await?;
+    let devices = owner.device_catalog(username, &session).await?;
+    let device = devices.entries.first().context("missing local device")?.id;
+    let CommunityResult::Opened(community) = owner
+        .community(
+            &session,
+            CommunityAction::Create {
+                name: "Product voice probe".into(),
+                rules: String::new(),
+                client_op_id: [4; 16],
+            },
+        )
+        .await?
+    else {
+        anyhow::bail!("missing voice community")
+    };
+    let channel = community
+        .channels
+        .iter()
+        .find(|channel| channel.kind == ChannelKind::Voice)
+        .context("missing voice channel")?
+        .id;
+    let CommunityResult::Invite(invite) = owner
+        .community(
+            &session,
+            CommunityAction::CreateInvite {
+                community: community.membership.id,
+                max_uses: Some(2),
+                lifetime_seconds: 600,
+            },
+        )
+        .await?
+    else {
+        anyhow::bail!("missing voice invite")
+    };
+    let mut peers = vec![(
+        owner,
+        username,
+        session,
+        devices.entries[0].fingerprint.clone(),
+    )];
+    for name in ["Alice", "Bob"] {
+        let client = client_at(root.path(), bound, name)?;
+        let token = register(&client, name, &root.path().join("mail")).await?;
+        assert!(matches!(
+            client
+                .community(&token, CommunityAction::Join { code: invite.code })
+                .await?,
+            CommunityResult::Opened(_)
+        ));
+        let snapshot = client.device_catalog(name, &token).await?;
+        peers.push((client, name, token, snapshot.entries[0].fingerprint.clone()));
+    }
+    for (client, _, token, _) in &peers {
+        assert!(matches!(
+            client
+                .direct_request(token, DirectAction::SetPolicy(DmPolicy::AllowRequests))
+                .await?,
+            DirectResult::PolicySet
+        ));
+    }
+    for (index, (a, a_name, a_token, a_key)) in peers.iter().enumerate() {
+        for (offset, (b, b_name, b_token, b_key)) in peers.iter().enumerate().skip(index + 1) {
+            let request = DirectAction::Request {
+                username: (*b_name).into(),
+                client_op_id: [offset as u8; 16],
+            };
+            let DirectResult::Updated(pending) = a.direct_request(a_token, request.clone()).await?
+            else {
+                anyhow::bail!("missing voice trust request")
+            };
+            let DirectResult::Updated(b_request) = b
+                .direct_request(
+                    b_token,
+                    DirectAction::Resolve {
+                        id: pending.id,
+                        decision: Decision::Accept,
+                    },
+                )
+                .await?
+            else {
+                anyhow::bail!("voice trust request refused")
+            };
+            let DirectResult::Updated(a_request) = a.direct_request(a_token, request).await? else {
+                anyhow::bail!("missing accepted voice trust request")
+            };
+            a.peer_devices(a_name, a_token, &a_request, Some(b_key))
+                .await?;
+            b.peer_devices(b_name, b_token, &b_request, Some(a_key))
+                .await?;
+        }
+    }
+    let admin = client_at(root.path(), bound, "voice-owner-admin")?;
+    let Outcome::Authenticated {
+        session: admin_token,
+        ..
+    } = admin
+        .call(Operation::SignIn {
+            login: username.into(),
+            password: TEST_PASSWORD.into(),
+        })
+        .await?
+    else {
+        anyhow::bail!("missing administrator session")
+    };
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut updates = Vec::new();
+    for (client, name, token, _) in peers {
+        let (status, update) = watch::channel(VoiceStatus::Connecting);
+        updates.push(update);
+        tasks.spawn(async move {
+            let (_mute, muted) = watch::channel(true);
+            (
+                name,
+                client.run_voice(name, &token, channel, status, muted).await,
+            )
+        });
+    }
+    let connected = |updates: &[watch::Receiver<VoiceStatus>]| {
+        let status = *updates[0].borrow();
+        if let VoiceStatus::Connected { generation, epoch } = status
+            && epoch > 0
+            && updates.iter().all(|update| *update.borrow() == status)
+        {
+            Some(generation)
+        } else {
+            None
+        }
+    };
+    let generation = timeout(Duration::from_secs(18), async {
+        loop {
+            if let Some(generation) = connected(&updates) { break Ok(generation); }
+            tokio::select! {
+                reply = tasks.join_next() => anyhow::bail!("voice ended before all peers connected: {reply:?}"),
+                _ = sleep(Duration::from_millis(50)) => {}
+            }
+        }
+    }).await.context("Timed out connecting three Windows product voice peers through SFU")??;
+    let reply = admin
+        .call(Operation::RevokeDevice {
+            session: admin_token,
+            device_id: device,
+        })
+        .await?;
+    assert!(matches!(reply, Outcome::DeviceRevoked));
+    let (revoked, result) = timeout(Duration::from_secs(12), tasks.join_next())
+        .await?
+        .context("missing revoked voice task")??;
+    assert_eq!(revoked, username);
+    assert!(result.is_err());
+    timeout(Duration::from_secs(18), async {
+        loop {
+            if connected(&updates[1..]).is_some_and(|next| next != generation) {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::select! {
+                reply = tasks.join_next() => anyhow::bail!("retained voice task ended: {reply:?}"),
+                _ = sleep(Duration::from_millis(50)) => {}
+            }
+        }
+    })
+    .await
+    .context("Remaining Windows peers did not reconnect with a fresh MLS group")??;
+    Ok(())
+}
+
 #[test]
 fn checkpoint_discards_duplicate_events_and_rejects_gaps() -> Result<()> {
     let stream = [42; 16];

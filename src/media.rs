@@ -325,7 +325,7 @@ impl Drop for Connection {
     }
 }
 
-async fn create_offer(peer: &PeerConnection) -> Result<SessionDescription> {
+pub(crate) async fn create_offer(peer: &PeerConnection) -> Result<SessionDescription> {
     // Legacy offer-to-receive flags override the transceiver directions.
     Ok(peer
         .create_offer(OfferOptions {

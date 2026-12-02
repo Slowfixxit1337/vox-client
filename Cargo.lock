@@ -8220,7 +8220,7 @@ dependencies = [
 [[package]]
 name = "vox-protocol"
 version = "0.1.0"
-source = "git+https://github.com/Slowfixxit1337/vox-protocol.git?rev=30f8af725303448e7c1e78d43df32d2b0bf24309#30f8af725303448e7c1e78d43df32d2b0bf24309"
+source = "git+https://github.com/Slowfixxit1337/vox-protocol.git?rev=bfa2915e6f478e3fe1adfe72141da53889c91856#bfa2915e6f478e3fe1adfe72141da53889c91856"
 dependencies = [
  "postcard",
  "serde",
