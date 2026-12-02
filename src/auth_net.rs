@@ -24,6 +24,7 @@ use windows::{
     core::PCWSTR,
 };
 
+pub(crate) mod archive;
 mod attachments;
 mod community;
 mod devices;

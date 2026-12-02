@@ -145,6 +145,25 @@ impl Client {
         attachment: &Attachment,
         path: &Path,
     ) -> Result<()> {
+        let contents = self.read_attachment(session, scope, attachment).await?;
+        let mut file = fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        if let Err(error) = file.write_all(&contents).and_then(|_| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn read_attachment(
+        &self,
+        session: &str,
+        scope: AttachmentScope,
+        attachment: &Attachment,
+    ) -> Result<Zeroizing<Vec<u8>>> {
         let key = attachment.key()?;
         let mut contents = Zeroizing::new(Vec::with_capacity(attachment.size as usize));
         for index in 0..attachment.count() {
@@ -175,16 +194,7 @@ impl Client {
                 .map_err(|_| anyhow::anyhow!("Attachment integrity check failed"))?;
             contents.extend_from_slice(bytes);
         }
-        let mut file = fs::File::options()
-            .write(true)
-            .create_new(true)
-            .open(path)?;
-        if let Err(error) = file.write_all(&contents).and_then(|_| file.sync_all()) {
-            drop(file);
-            let _ = fs::remove_file(path);
-            return Err(error.into());
-        }
-        Ok(())
+        Ok(contents)
     }
 
     async fn attachment_request(
@@ -228,7 +238,7 @@ fn nonce(index: u32) -> Nonce {
     Nonce::assume_unique_for_key(nonce)
 }
 
-fn valid_name(name: &str) -> bool {
+pub(super) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 240
         && !name.ends_with(['.', ' '])

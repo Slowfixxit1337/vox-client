@@ -878,6 +878,28 @@ async fn wss_direct_chat_reopens_and_keeps_mls_state() -> anyhow::Result<()> {
         .await?;
     assert_eq!(fs::read(saved)?, picture);
 
+    use crate::auth_net::archive::{Entry, RecoveryKey};
+    use sha2::{Digest, Sha256};
+    let staging = tempfile::tempdir()?;
+    let key = RecoveryKey::generate()?;
+    bob.export_dm_archive("Bob", &b, &b_request, staging.path(), &key)
+        .await?;
+    let imported_key = RecoveryKey::parse(&key.encoded())?;
+    let portable = tempfile::tempdir()?;
+    fs::copy(
+        staging.path().join("vox-dm.v1"),
+        portable.path().join("vox-dm.v1"),
+    )?;
+    let late = alice
+        .sync_direct_chat(
+            "Alice",
+            &a,
+            &a_request,
+            Some("after archive boundary".into()),
+        )
+        .await?;
+    assert_eq!(late.messages.len(), 4);
+
     let bob_other = client_at(root.path(), bound, "bob-chat-other")?;
     let other_session = sign_in(&bob_other, "Bob").await?;
     let catalog = bob_other.device_catalog("Bob", &other_session).await?;
@@ -891,11 +913,27 @@ async fn wss_direct_chat_reopens_and_keeps_mls_state() -> anyhow::Result<()> {
             .is_err()
     );
     assert!(!denied_path.exists());
+    let snapshot = bob_other.import_dm_archive("Bob", portable.path(), &imported_key)?;
+    assert_eq!(snapshot.entries.len(), 3);
+    assert!(matches!(&snapshot.entries[0], Entry::Text { text, mine: false } if text == secret));
+    let restored = root.path().join("restored.png");
+    snapshot.write_attachment(2, &restored)?;
+    assert_eq!(
+        Sha256::digest(fs::read(restored)?),
+        Sha256::digest(&picture)
+    );
     let current = catalog
         .entries
         .iter()
         .find(|entry| entry.state == TrustState::Local)
         .context("missing new local device")?;
+    let unverified = alice.peer_devices("Alice", &a, &a_request, None).await?;
+    assert!(
+        unverified
+            .entries
+            .iter()
+            .any(|entry| { entry.id == current.id && entry.state == TrustState::Unverified })
+    );
     alice
         .peer_devices("Alice", &a, &a_request, Some(&current.fingerprint))
         .await?;

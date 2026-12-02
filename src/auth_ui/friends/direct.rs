@@ -1,6 +1,8 @@
 use super::*;
+use crate::auth_net::archive::{Archive, Entry, RecoveryKey};
 use crate::auth_net::{DeviceSnapshot, DirectChat, TrustState};
 use gpui_kit::component::input::{Textarea, TextareaState};
+use std::sync::Arc;
 use vox_protocol::direct::{
     Decision, DirectAction, DirectRequest, DirectResult, DmPolicy, RequestState,
 };
@@ -18,6 +20,10 @@ pub(super) struct DirectView {
     queued: bool,
     peer: Option<PeerCheck>,
     chat: Option<ChatPanel>,
+    archive_key: Entity<InputState>,
+    archive: Option<Arc<Archive>>,
+    archive_busy: bool,
+    archive_notice: Option<&'static str>,
     _fingerprint_submit: Subscription,
     _message_submit: Subscription,
     _message_search: Subscription,
@@ -84,6 +90,14 @@ impl DirectView {
             queued: false,
             peer: None,
             chat: None,
+            archive_key: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Recovery key")
+                    .masked(true)
+            }),
+            archive: None,
+            archive_busy: false,
+            archive_notice: None,
             _fingerprint_submit: fingerprint_submit,
             _message_submit: message_submit,
             _message_search: search_subscription,
@@ -99,6 +113,11 @@ impl DirectView {
         self.queued = false;
         self.peer = None;
         self.chat = None;
+        self.archive = None;
+        self.archive_busy = false;
+        self.archive_notice = None;
+        self.archive_key
+            .update(cx, |field, cx| field.set_value("", window, cx));
         self.input
             .update(cx, |field, cx| field.set_value("", window, cx));
         self.fingerprint
@@ -111,6 +130,217 @@ impl DirectView {
 }
 
 impl AuthView {
+    fn archive_action(&mut self, export: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Screen::Friends(session) = &self.screen else {
+            return;
+        };
+        let direct = &mut self.social.direct;
+        if direct.archive_busy {
+            return;
+        }
+        let key = RecoveryKey::parse(&direct.archive_key.read(cx).value());
+        let Ok(key) = key else {
+            direct.archive_notice = Some("Enter a 64-digit recovery key.");
+            cx.notify();
+            return;
+        };
+        let request = direct.chat.as_ref().map(|chat| chat.request.clone());
+        if export && request.is_none() {
+            return;
+        }
+        direct
+            .archive_key
+            .update(cx, |field, cx| field.set_value("", window, cx));
+        direct.archive_busy = true;
+        direct.archive_notice = None;
+        let generation = self.social.generation;
+        let owner = session.username.clone();
+        let token = session.token.clone();
+        let client = self.client.clone();
+        let runtime = self.runtime.clone();
+        let folder = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(
+                if export {
+                    "Choose an empty archive folder"
+                } else {
+                    "Choose the archive folder"
+                }
+                .into(),
+            ),
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = if let Ok(Ok(Some(paths))) = folder.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                Some(
+                    runtime
+                        .spawn(async move {
+                            if let Some(request) = request.filter(|_| export) {
+                                client
+                                    .export_dm_archive(&owner, &token, &request, &path, &key)
+                                    .await?;
+                                Ok::<_, anyhow::Error>(None)
+                            } else {
+                                client.import_dm_archive(&owner, &path, &key).map(Some)
+                            }
+                        })
+                        .await,
+                )
+            } else {
+                None
+            };
+            let _ = view.update_in(cx, |view, _, cx| {
+                if view.social.generation != generation {
+                    return;
+                }
+                let direct = &mut view.social.direct;
+                direct.archive_busy = false;
+                match result {
+                    Some(Ok(Ok(Some(archive)))) => {
+                        direct.archive = Some(Arc::new(archive));
+                    }
+                    Some(Ok(Ok(None))) => {
+                        direct.archive_notice = Some("Encrypted archive saved.");
+                    }
+                    Some(_) => {
+                        direct.archive_notice = Some(
+                            "Couldn't open or save the archive. Check the key, folder and access.",
+                        );
+                    }
+                    None => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn archive_controls(&self, export: bool, cx: &mut Context<Self>) -> AnyElement {
+        let direct = &self.social.direct;
+        div().flex().flex_col().gap(px(4.))
+            .child(div().flex().gap(px(4.))
+                .child(social_input(&direct.archive_key, "Archive recovery key"))
+                .when(export, |row| row.child(
+                    button("generate-archive-key", "Generate and copy key", direct.archive_busy)
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            let direct = &mut view.social.direct;
+                            if let Ok(key) = RecoveryKey::generate() {
+                                let encoded = key.encoded();
+                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(encoded.clone()));
+                                direct.archive_key.update(cx, |field, cx| field.set_value(encoded, window, cx));
+                                direct.archive_notice = Some("Recovery key copied. Keep a copy separate from the archive.");
+                            } else {
+                                direct.archive_notice = Some("Couldn't generate a recovery key.");
+                            }
+                            cx.notify();
+                        }))))
+                .child(button("dm-archive-action", if export { "Export archive" } else { "Open archive" }, direct.archive_busy)
+                    .on_click(cx.listener(move |view, _, window, cx| view.archive_action(export, window, cx)))))
+            .children(direct.archive_notice)
+            .into_any_element()
+    }
+
+    fn archive_panel(&self, archive: &Arc<Archive>, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(6.))
+            .child(
+                button("close-dm-archive", "Close archive", false).on_click(cx.listener(
+                    |view, _, _, cx| {
+                        view.social.direct.archive = None;
+                        view.social.direct.archive_notice = None;
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(format!("Archive · @{}", archive.peer))
+            .children(self.social.direct.archive_notice)
+            .child(
+                div()
+                    .id("dm-archive-entries")
+                    .overflow_y_scroll()
+                    .min_h_0()
+                    .flex_1()
+                    .children(archive.entries.iter().enumerate().map(|(index, entry)| {
+                        let mine = match entry {
+                            Entry::Text { mine, .. } | Entry::File { mine, .. } => *mine,
+                        };
+                        let row = div().child(if mine {
+                            "You".to_owned()
+                        } else {
+                            format!("@{}", archive.peer)
+                        });
+                        match entry {
+                            Entry::Text { text, .. } => row.child(chat_markdown(
+                                ("archive-text", index),
+                                if text.starts_with('\0') {
+                                    "Unsupported message"
+                                } else {
+                                    text
+                                },
+                            )),
+                            Entry::File { name, .. } => {
+                                let name = name.clone();
+                                let archive = Arc::clone(archive);
+                                row.child(name.clone()).child(
+                                    button(("archive-file", index), "Save file", false).on_click(
+                                        cx.listener(move |view, _, window, cx| {
+                                            view.save_archive_file(
+                                                Arc::clone(&archive),
+                                                index,
+                                                &name,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ),
+                                )
+                            }
+                        }
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn save_archive_file(
+        &mut self,
+        archive: Arc<Archive>,
+        index: usize,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let result = cx.prompt_for_new_path(std::path::Path::new(""), Some(name));
+        let generation = self.social.generation;
+        let runtime = self.runtime.clone();
+        cx.spawn_in(window, async move |view, cx| {
+            let Ok(Ok(Some(path))) = result.await else {
+                return;
+            };
+            let saved = runtime
+                .spawn_blocking(move || archive.write_attachment(index, &path))
+                .await;
+            let _ = view.update_in(cx, |view, _, cx| {
+                if view.social.generation == generation {
+                    view.social.direct.archive_notice = Some(if matches!(saved, Ok(Ok(()))) {
+                        "Archived file saved."
+                    } else {
+                        "Couldn't save the archived file. Choose a new destination."
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn sync_secure_chat(&mut self, send: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_secure_chat_inner(send, None, window, cx);
     }
@@ -468,6 +698,9 @@ impl AuthView {
 
     pub(super) fn direct_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let direct = &self.social.direct;
+        if let Some(archive) = &direct.archive {
+            return self.archive_panel(archive, cx);
+        }
         if let Some(chat) = &direct.chat {
             return self.secure_chat_panel(chat, cx);
         }
@@ -477,6 +710,7 @@ impl AuthView {
             .flex_1()
             .min_h_0()
             .gap(px(7.))
+            .child(self.archive_controls(false, cx))
             .child(div().text_sm().child("Who can request a chat"))
             .child(
                 div().flex().gap(px(4.)).children(
@@ -650,6 +884,7 @@ impl AuthView {
                     ),
             )
             .children(chat.notice)
+            .child(self.archive_controls(true, cx))
             .when(chat.snapshot.is_some(), |panel| {
                 panel.child(social_input(&direct.message_search, "Search this chat"))
             })
