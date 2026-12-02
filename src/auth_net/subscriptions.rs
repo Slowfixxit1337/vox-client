@@ -1,5 +1,5 @@
 use super::{Client, devices::DeviceStore};
-use crate::{Socket, open_with_optional, receive_binary, response};
+use crate::{Socket, open_negotiated, receive_binary, response};
 use anyhow::{Context, Result, ensure};
 use futures_util::SinkExt;
 use rand::{TryRng, rngs::SysRng};
@@ -10,9 +10,12 @@ use tokio::{
 };
 use tokio_tungstenite::tungstenite::{self, Message as WsMessage};
 use vox_protocol::{
-    AccountChange, AccountEvents, AccountSnapshot, CAP_ACCOUNT_EVENTS, CAP_FRAME_E2EE, CAP_SOCIAL,
-    ErrorCode, GetAccountSnapshot, MINOR, Message, ProtocolError, Resume, SnapshotRequired,
-    auth::DeviceRecord, decode, encode,
+    AccountChange, AccountEvents, AccountSnapshot, CAP_ACCOUNT_EVENTS, CAP_FRAME_E2EE,
+    CAP_PRESENCE, CAP_SOCIAL, ErrorCode, GetAccountSnapshot, MINOR, Message, PresenceSnapshot,
+    ProtocolError, Resume, SnapshotRequired,
+    auth::{DeviceRecord, Operation, Outcome},
+    decode, encode,
+    presence::{PollPresence, PresenceMode},
 };
 use zeroize::Zeroizing;
 
@@ -29,11 +32,12 @@ impl Client {
         username: &str,
         session: String,
         updates: watch::Sender<Option<AccountSnapshot>>,
+        presence: watch::Sender<Option<PresenceSnapshot>>,
     ) {
         let session = Zeroizing::new(session);
         tokio::select! {
             _ = updates.closed() => {}
-            _ = self.subscription_loop(username, &session, &updates) => {}
+            _ = self.subscription_loop(username, &session, &updates, &presence) => {}
         }
     }
 
@@ -42,15 +46,31 @@ impl Client {
         username: &str,
         session: &str,
         updates: &watch::Sender<Option<AccountSnapshot>>,
+        presence: &watch::Sender<Option<PresenceSnapshot>>,
     ) -> Result<()> {
         let store = self.device_store(username)?;
         let mut checkpoint = Checkpoint::load(&store).unwrap_or_default();
         let mut backoff = INITIAL_BACKOFF;
         loop {
             let result = async {
-                let mut socket = timeout(REPLY_TIMEOUT, self.open_subscription()).await??;
+                let (mut socket, capabilities) =
+                    timeout(REPLY_TIMEOUT, self.open_subscription()).await??;
                 let mut id = 2;
                 loop {
+                    if capabilities & CAP_PRESENCE != 0 {
+                        let Some(snapshot) = poll_presence(&mut socket, id, session).await? else {
+                            updates.send_replace(None);
+                            return Ok(());
+                        };
+                        presence.send_if_modified(|previous| {
+                            if previous.as_ref() == Some(&snapshot) {
+                                return false;
+                            }
+                            *previous = Some(snapshot);
+                            true
+                        });
+                        id += 1;
+                    }
                     if !checkpoint
                         .sync(&mut socket, &store, session, &mut id)
                         .await?
@@ -69,6 +89,7 @@ impl Client {
                 }
             }
             .await;
+            presence.send_if_modified(|previous| previous.take().is_some());
             match result {
                 Ok(()) => return Ok(()),
                 Err(error) if legacy_server(&error) => return Ok(()),
@@ -81,15 +102,55 @@ impl Client {
         }
     }
 
-    async fn open_subscription(&self) -> Result<Socket> {
-        open_with_optional(
+    async fn open_subscription(&self) -> Result<(Socket, u64)> {
+        open_negotiated(
             format!("wss://{}/v1/subscriptions", self.address.authority()),
             self.tls.clone(),
             CAP_FRAME_E2EE | CAP_ACCOUNT_EVENTS,
-            CAP_SOCIAL,
+            CAP_SOCIAL | CAP_PRESENCE,
         )
         .await
     }
+
+    pub(crate) async fn set_presence_mode(&self, session: &str, mode: PresenceMode) -> Result<()> {
+        match self
+            .call(Operation::SetPresence {
+                session: session.into(),
+                mode,
+            })
+            .await?
+        {
+            Outcome::PresenceSet => Ok(()),
+            Outcome::Rejected { code, .. } => {
+                anyhow::bail!("Vox rejected presence change: {code:?}")
+            }
+            _ => anyhow::bail!("unexpected Vox presence response"),
+        }
+    }
+}
+
+async fn poll_presence(
+    socket: &mut Socket,
+    id: u64,
+    session: &str,
+) -> Result<Option<PresenceSnapshot>> {
+    let bytes = request_reply(
+        socket,
+        id,
+        &PollPresence {
+            session: session.into(),
+        },
+    )
+    .await?;
+    if session_expired(&bytes, id)? {
+        return Ok(None);
+    }
+    let snapshot: PresenceSnapshot = response(&bytes, id)?;
+    ensure!(
+        snapshot.friends.len() <= 128,
+        "invalid Vox presence snapshot"
+    );
+    Ok(Some(snapshot))
 }
 
 fn legacy_server(error: &anyhow::Error) -> bool {

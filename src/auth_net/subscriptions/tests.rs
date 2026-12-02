@@ -9,6 +9,7 @@ use std::{
 use vox_protocol::{
     EventCursor,
     auth::{Operation, Outcome},
+    presence::PublicPresence,
     social::{Contact, Relationship, Resolution, SocialAction, SocialError, SocialResult},
 };
 
@@ -136,7 +137,7 @@ async fn wss_resume_across_disconnect_and_api_restart() -> Result<()> {
     let store = client.device_store(username)?;
     let mut checkpoint = Checkpoint::load(&store)?;
     assert!(checkpoint.0.is_none());
-    let mut socket = client.open_subscription().await?;
+    let (mut socket, _) = client.open_subscription().await?;
     let mut id = 2;
     assert!(
         checkpoint
@@ -167,7 +168,7 @@ async fn wss_resume_across_disconnect_and_api_restart() -> Result<()> {
     let mut api = Api::start(&binary, root.path(), bound).await?;
 
     // Read the exact missed sequence from a new socket and process, then replay it.
-    let mut socket = client.open_subscription().await?;
+    let (mut socket, _) = client.open_subscription().await?;
     let request = Resume {
         session: session.clone(),
         cursor: Some(initial.cursor),
@@ -200,24 +201,29 @@ async fn wss_resume_across_disconnect_and_api_restart() -> Result<()> {
 
     // Keep the production worker running across another process restart.
     let (updates, mut receiver) = watch::channel(None);
+    let (presence, mut statuses) = watch::channel(None);
     let worker_client = client.clone();
     let worker_session = session.clone();
     let worker = tokio::spawn(async move {
         worker_client
-            .subscribe_devices(username, worker_session, updates)
+            .subscribe_devices(username, worker_session, updates, presence)
             .await;
     });
     let current = wait_for_update(&mut receiver).await?;
     assert_eq!(Some(&current), replayed.0.as_ref());
+    assert!(statuses.borrow_and_update().is_some());
     let id = second
         .device_catalog(username, &second_session)
         .await?
         .entries[0]
         .id;
     api.stop()?;
+    timeout(Duration::from_secs(5), statuses.changed()).await??;
+    assert!(statuses.borrow_and_update().is_none());
     let _api = Api::start(&binary, root.path(), bound).await?;
     client.revoke_device(username, &session, id).await?;
     let next = wait_for_update(&mut receiver).await?;
+    assert!(statuses.borrow_and_update().is_some());
     assert_eq!(next.cursor.sequence, 3);
     assert_eq!(next.cursor.stream, current.cursor.stream);
     let directory = client.project_devices(username, next.devices.clone())?;
@@ -265,7 +271,7 @@ async fn wss_friends_requests_race_replay_and_offline_cache() -> Result<()> {
         .await?,
         2,
     )?;
-    let mut current = bob.open_subscription().await?;
+    let (mut current, _) = bob.open_subscription().await?;
     assert!(
         alice
             .social_directory("Alice", &alice_token)
@@ -385,6 +391,192 @@ fn send(username: &str, operation: u8) -> SocialAction {
         username: username.into(),
         client_op_id: [operation; 16],
     }
+}
+
+#[tokio::test]
+#[ignore = "requires VOX_TEST_EVENTS_API and VOX_TEST_EVENTS_TLS"]
+async fn wss_presence_is_private_and_tracks_each_connection() -> Result<()> {
+    let (root, binary, bound, mut api) = fixture().await?;
+    let alice = client_at(root.path(), bound, "alice-profile")?;
+    let bob = client_at(root.path(), bound, "bob-profile")?;
+    let outbox = root.path().join("mail");
+    let alice_token = register(&alice, "Alice", &outbox).await?;
+    let bob_token = register(&bob, "Bob", &outbox).await?;
+    let bob_other = sign_in(&bob, "Bob").await?;
+    let mut alice_ws = alice.open_subscription().await?;
+    let mut bob_ws = bob.open_subscription().await?;
+    assert!(alice_ws.1 & CAP_PRESENCE != 0 && bob_ws.1 & CAP_PRESENCE != 0);
+    let mut alice_id = 2;
+    let mut bob_id = 2;
+    assert!(
+        presence_sample(&mut alice_ws.0, &mut alice_id, &alice_token)
+            .await?
+            .friends
+            .is_empty()
+    );
+    presence_sample(&mut bob_ws.0, &mut bob_id, &bob_token).await?;
+    let request = updated(alice.social(&alice_token, send("Bob", 1)).await?)?;
+    assert!(
+        presence_sample(&mut bob_ws.0, &mut bob_id, &bob_token)
+            .await?
+            .friends
+            .is_empty()
+    );
+    bob.social(&bob_token, resolve(request.request_id, Resolution::Accept))
+        .await?;
+    assert_eq!(
+        bob_status(&mut alice_ws.0, &mut alice_id, &alice_token).await?,
+        PublicPresence::Online
+    );
+
+    for (mode, public) in [
+        (PresenceMode::Away, PublicPresence::Away),
+        (PresenceMode::DoNotDisturb, PublicPresence::DoNotDisturb),
+        (PresenceMode::Invisible, PublicPresence::Offline),
+        (PresenceMode::Online, PublicPresence::Online),
+    ] {
+        bob.set_presence_mode(&bob_other, mode).await?;
+        assert_eq!(
+            presence_sample(&mut bob_ws.0, &mut bob_id, &bob_token)
+                .await?
+                .mode,
+            mode
+        );
+        assert_eq!(
+            bob_status(&mut alice_ws.0, &mut alice_id, &alice_token).await?,
+            public
+        );
+    }
+
+    let mut second = bob.open_subscription().await?.0;
+    let mut second_id = 2;
+    presence_sample(&mut second, &mut second_id, &bob_other).await?;
+    drop(bob_ws);
+    bob.call(Operation::SignOut { session: bob_token }).await?;
+    assert_eq!(
+        bob_status(&mut alice_ws.0, &mut alice_id, &alice_token).await?,
+        PublicPresence::Online
+    );
+    bob.call(Operation::SignOut {
+        session: bob_other.clone(),
+    })
+    .await?;
+    assert_eq!(
+        bob_status(&mut alice_ws.0, &mut alice_id, &alice_token).await?,
+        PublicPresence::Offline
+    );
+    assert!(
+        poll_presence(&mut second, second_id, &bob_other)
+            .await?
+            .is_none()
+    );
+    drop(second);
+
+    let bob_token = sign_in(&bob, "Bob").await?;
+    bob.set_presence_mode(&bob_token, PresenceMode::Invisible)
+        .await?;
+    api.stop()?;
+    let _api = Api::start(&binary, root.path(), bound).await?;
+    let mut alice_ws = alice.open_subscription().await?.0;
+    let mut alice_id = 2;
+    assert_eq!(
+        bob_status(&mut alice_ws, &mut alice_id, &alice_token).await?,
+        PublicPresence::Offline
+    );
+
+    let (updates, receiver) = watch::channel(None);
+    let (presence, mut statuses) = watch::channel(None);
+    let worker_bob = bob.clone();
+    let worker_token = bob_token.clone();
+    let worker = tokio::spawn(async move {
+        worker_bob
+            .subscribe_devices("Bob", worker_token, updates, presence)
+            .await;
+    });
+    timeout(REPLY_TIMEOUT, statuses.changed()).await??;
+    assert_eq!(
+        statuses
+            .borrow_and_update()
+            .as_ref()
+            .context("missing live presence")?
+            .mode,
+        PresenceMode::Invisible
+    );
+    assert_eq!(
+        bob_status(&mut alice_ws, &mut alice_id, &alice_token).await?,
+        PublicPresence::Offline
+    );
+    bob.set_presence_mode(&bob_token, PresenceMode::Online)
+        .await?;
+    assert_eq!(
+        bob_status(&mut alice_ws, &mut alice_id, &alice_token).await?,
+        PublicPresence::Online
+    );
+    drop(receiver);
+    timeout(Duration::from_secs(2), worker).await??;
+    // The server can be waiting on an in-flight Resume heartbeat when the socket closes.
+    timeout(Duration::from_secs(12), async {
+        while bob_status(&mut alice_ws, &mut alice_id, &alice_token).await?
+            != PublicPresence::Offline
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    let mut reconnected = bob.open_subscription().await?.0;
+    assert!(
+        poll_presence(&mut reconnected, 2, &bob_token)
+            .await?
+            .is_some()
+    );
+    alice
+        .social(
+            &alice_token,
+            resolve(request.request_id, Resolution::Remove),
+        )
+        .await?;
+    assert!(
+        presence_sample(&mut alice_ws, &mut alice_id, &alice_token)
+            .await?
+            .friends
+            .is_empty()
+    );
+    Ok(())
+}
+
+async fn sign_in(client: &Client, username: &str) -> Result<String> {
+    match client
+        .call(Operation::SignIn {
+            login: username.into(),
+            password: TEST_PASSWORD.into(),
+        })
+        .await?
+    {
+        Outcome::Authenticated { session, .. } => Ok(session),
+        _ => anyhow::bail!("sign-in did not create a session"),
+    }
+}
+
+async fn presence_sample(
+    socket: &mut Socket,
+    id: &mut u64,
+    session: &str,
+) -> Result<PresenceSnapshot> {
+    let value = poll_presence(socket, *id, session)
+        .await?
+        .context("missing presence reply")?;
+    *id += 1;
+    Ok(value)
+}
+
+async fn bob_status(socket: &mut Socket, id: &mut u64, session: &str) -> Result<PublicPresence> {
+    let snapshot = presence_sample(socket, id, session).await?;
+    let [friend] = snapshot.friends.as_slice() else {
+        anyhow::bail!("expected exactly one friend")
+    };
+    assert_eq!(friend.username, "Bob");
+    Ok(friend.status)
 }
 
 fn resolve(request_id: [u8; 16], action: Resolution) -> SocialAction {

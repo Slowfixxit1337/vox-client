@@ -353,6 +353,16 @@ async fn open_with_optional(
     required: u64,
     optional: u64,
 ) -> Result<Socket> {
+    let (socket, _) = open_negotiated(url, tls, required, optional).await?;
+    Ok(socket)
+}
+
+async fn open_negotiated(
+    url: String,
+    tls: Option<Connector>,
+    required: u64,
+    optional: u64,
+) -> Result<(Socket, u64)> {
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_FRAME))
         .max_frame_size(Some(MAX_FRAME));
@@ -369,7 +379,7 @@ async fn open_with_optional(
         reply.minor == MINOR && reply.capabilities & required == required,
         "server did not negotiate required capabilities"
     );
-    Ok(socket)
+    Ok((socket, reply.capabilities & hello.capabilities))
 }
 
 async fn exchange<M: Message, R: Message>(socket: &mut Socket, id: u64, request: &M) -> Result<R> {

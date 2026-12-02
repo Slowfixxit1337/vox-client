@@ -49,12 +49,16 @@ impl AuthView {
         cx: &mut Context<Self>,
     ) {
         let (updates, mut receiver) = tokio::sync::watch::channel(None);
+        let (presence, presence_updates) = tokio::sync::watch::channel(None);
+        self.listen_presence(presence_updates, window, cx);
         let client = self.client.clone();
         let username = username.to_owned();
         let worker_user = username.clone();
         let token = token.to_owned();
         self.runtime.spawn(async move {
-            client.subscribe_devices(&worker_user, token, updates).await;
+            client
+                .subscribe_devices(&worker_user, token, updates, presence)
+                .await;
         });
         self.live_devices = None;
         let client = self.client.clone();

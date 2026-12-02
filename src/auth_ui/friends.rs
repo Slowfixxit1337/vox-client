@@ -1,4 +1,6 @@
 use super::*;
+mod presence;
+use presence::PresenceView;
 use rand::{TryRng, rngs::SysRng};
 use vox_protocol::social::{
     Contact, Relationship, Resolution, SocialAction, SocialError, SocialResult,
@@ -54,6 +56,7 @@ pub(super) struct SocialView {
     generation: u64,
     request_direction: Relationship,
     selected_request: Option<[u8; 16]>,
+    presence: PresenceView,
 }
 
 impl SocialView {
@@ -67,6 +70,7 @@ impl SocialView {
             generation: 0,
             request_direction: Relationship::Incoming,
             selected_request: None,
+            presence: PresenceView::default(),
         }
     }
 
@@ -77,6 +81,7 @@ impl SocialView {
         self.transition = None;
         self.request_direction = Relationship::Incoming;
         self.selected_request = None;
+        self.presence = PresenceView::default();
         self.search
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.target
@@ -338,6 +343,7 @@ impl AuthView {
                     ),
             )
             .child(div().flex_1())
+            .child(self.presence_controls(cx))
             .child(
                 button("social-settings", "Settings", self.busy).on_click(cx.listener(
                     |view, _, window, cx| {
@@ -423,6 +429,7 @@ impl AuthView {
             .filter(|contact| contact.relationship == Relationship::Friend)
             .peekable();
         let empty = contacts.peek().is_none();
+        let presence = &self.social.presence;
         let rows: Vec<_> = contacts
             .filter(|contact| {
                 contact
@@ -430,10 +437,13 @@ impl AuthView {
                     .to_ascii_lowercase()
                     .contains(search.trim_start_matches('@'))
             })
+            .filter(|contact| presence.includes(&contact.username))
             .map(|contact| self.friend_row(contact, cx))
             .collect();
         let hint = if empty {
             "No friends yet."
+        } else if presence.filter_needs_snapshot() {
+            "Presence is unavailable."
         } else {
             "No matching friends."
         };
@@ -444,14 +454,33 @@ impl AuthView {
             .flex_col()
             .gap(px(10.))
             .child(social_input(&self.social.search, "Search friends"))
+            .child(self.presence_filters(cx))
             .when(rows.is_empty(), |body| {
-                body.child(div().text_sm().child(hint)).when(empty, |body| {
-                    body.child(button("social-empty-add", "Add Friend", false).on_click(
-                        cx.listener(|view, _, window, cx| {
-                            view.select_social(Section::AddFriend, window, cx)
-                        }),
-                    ))
-                })
+                body.child(div().text_sm().child(hint))
+                    .when(empty, |body| {
+                        body.child(button("social-empty-add", "Add Friend", false).on_click(
+                            cx.listener(|view, _, window, cx| {
+                                view.select_social(Section::AddFriend, window, cx)
+                            }),
+                        ))
+                    })
+                    .when(!empty && !search.is_empty(), |body| {
+                        body.child(
+                            button("friends-clear-search", "Clear search", false).on_click(
+                                cx.listener(|view, _, window, cx| {
+                                    view.social
+                                        .search
+                                        .update(cx, |input, cx| input.set_value("", window, cx));
+                                    view.social
+                                        .search
+                                        .read(cx)
+                                        .focus_handle(cx)
+                                        .focus(window, cx);
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                    })
             })
             .child(
                 div()
@@ -607,9 +636,15 @@ impl AuthView {
             .child(
                 div()
                     .min_w_0()
-                    .text_sm()
-                    .truncate()
-                    .child(format!("@{}", contact.username)),
+                    .child(
+                        div()
+                            .text_sm()
+                            .truncate()
+                            .child(format!("@{}", contact.username)),
+                    )
+                    .when(contact.relationship == Relationship::Friend, |row| {
+                        row.child(self.social.presence.status_label(&contact.username))
+                    }),
             )
             .child(actions.flex_shrink_0())
             .into_any_element()
