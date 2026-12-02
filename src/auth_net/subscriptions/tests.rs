@@ -9,6 +9,7 @@ use std::{
 use vox_protocol::{
     EventCursor,
     auth::{Operation, Outcome},
+    social::{Contact, Relationship, Resolution, SocialAction, SocialError, SocialResult},
 };
 
 #[test]
@@ -91,9 +92,7 @@ impl Drop for Api {
     }
 }
 
-#[tokio::test]
-#[ignore = "requires VOX_TEST_EVENTS_API and VOX_TEST_EVENTS_TLS"]
-async fn wss_resume_across_disconnect_and_api_restart() -> Result<()> {
+async fn fixture() -> Result<(tempfile::TempDir, PathBuf, SocketAddr, Api)> {
     let binary = PathBuf::from(std::env::var("VOX_TEST_EVENTS_API")?).canonicalize()?;
     let tls = PathBuf::from(std::env::var("VOX_TEST_EVENTS_TLS")?);
     let root = tempfile::tempdir()?;
@@ -111,19 +110,27 @@ async fn wss_resume_across_disconnect_and_api_restart() -> Result<()> {
          [auth]\ndatabase = \"accounts.sqlite\"\ncode_key_file = \"auth.key\"\ntest_outbox = \"mail\"\n"
         ),
     )?;
-    let mut api = Api::start(&binary, root.path(), bound).await?;
-    let client_at = |profile| {
-        Client::from_options(&[
-            "--server".into(),
-            bound.to_string(),
-            "--ca".into(),
-            root.path().join("ca.pem").display().to_string(),
-            "--profile-dir".into(),
-            root.path().join(profile).display().to_string(),
-        ])
-    };
-    let client = client_at("first")?;
-    let second = client_at("second")?;
+    let api = Api::start(&binary, root.path(), bound).await?;
+    Ok((root, binary, bound, api))
+}
+
+fn client_at(root: &Path, bound: SocketAddr, profile: &str) -> Result<Client> {
+    Client::from_options(&[
+        "--server".into(),
+        bound.to_string(),
+        "--ca".into(),
+        root.join("ca.pem").display().to_string(),
+        "--profile-dir".into(),
+        root.join(profile).display().to_string(),
+    ])
+}
+
+#[tokio::test]
+#[ignore = "requires VOX_TEST_EVENTS_API and VOX_TEST_EVENTS_TLS"]
+async fn wss_resume_across_disconnect_and_api_restart() -> Result<()> {
+    let (root, binary, bound, mut api) = fixture().await?;
+    let client = client_at(root.path(), bound, "first")?;
+    let second = client_at(root.path(), bound, "second")?;
     let username = "resume_check";
     let session = register(&client, username, &root.path().join("mail")).await?;
     let store = client.device_store(username)?;
@@ -232,13 +239,174 @@ async fn wss_resume_across_disconnect_and_api_restart() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires VOX_TEST_EVENTS_API and VOX_TEST_EVENTS_TLS"]
+async fn wss_friends_requests_race_replay_and_offline_cache() -> Result<()> {
+    let (root, binary, bound, mut api) = fixture().await?;
+    let alice = client_at(root.path(), bound, "alice-profile")?;
+    let bob = client_at(root.path(), bound, "bob-profile")?;
+    let outbox = root.path().join("mail");
+    let alice_token = register(&alice, "Alice", &outbox).await?;
+    let bob_token = register(&bob, "Bob", &outbox).await?;
+    let mut legacy = crate::open(
+        format!("wss://{bound}/v1/subscriptions"),
+        bob.tls.clone(),
+        CAP_FRAME_E2EE | CAP_ACCOUNT_EVENTS,
+    )
+    .await?;
+    let old_snapshot: AccountSnapshot = response(
+        &request_reply(
+            &mut legacy,
+            2,
+            &GetAccountSnapshot {
+                session: bob_token.clone(),
+            },
+        )
+        .await?,
+        2,
+    )?;
+    let mut current = bob.open_subscription().await?;
+    assert!(
+        alice
+            .social_directory("Alice", &alice_token)
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        alice.social(&alice_token, send("@aLiCe", 0)).await?,
+        SocialResult::Rejected(SocialError::OwnUsername)
+    );
+    assert_eq!(
+        alice.social(&alice_token, send("!bad", 0)).await?,
+        SocialResult::Rejected(SocialError::InvalidUsername)
+    );
+    assert_eq!(
+        alice.social(&alice_token, send("missing", 0)).await?,
+        SocialResult::Rejected(SocialError::Unavailable)
+    );
+    let request = updated(alice.social(&alice_token, send("@bOB", 1)).await?)?;
+    assert_eq!(request.relationship, Relationship::Outgoing);
+    for operation in [1, 2] {
+        assert_eq!(
+            alice.social(&alice_token, send("Bob", operation)).await?,
+            SocialResult::Updated(request.clone())
+        );
+    }
+    let incoming = updated(bob.social(&bob_token, send("Alice", 5)).await?)?;
+    assert_eq!(incoming.relationship, Relationship::Incoming);
+    assert_eq!(incoming.request_id, request.request_id);
+    assert_eq!(
+        bob.social_directory("Bob", &bob_token).await?,
+        vec![incoming]
+    );
+
+    let resume = Resume {
+        session: bob_token.clone(),
+        cursor: Some(old_snapshot.cursor),
+    };
+    response::<SnapshotRequired>(&request_reply(&mut legacy, 3, &resume).await?, 3)?;
+    let batch: AccountEvents = response(&request_reply(&mut current, 2, &resume).await?, 2)?;
+    assert_eq!(
+        batch.events,
+        vec![vox_protocol::AccountEvent {
+            sequence: old_snapshot.cursor.sequence + 1,
+            change: AccountChange::SocialChanged,
+        }]
+    );
+
+    let id = request.request_id;
+    let (accept, cancel) = tokio::join!(
+        bob.social(&bob_token, resolve(id, Resolution::Accept)),
+        alice.social(&alice_token, resolve(id, Resolution::Cancel)),
+    );
+    let accepted = updated(accept?)?.relationship;
+    assert_eq!(accepted, updated(cancel?)?.relationship);
+    let friend_id = if accepted == Relationship::Canceled {
+        let next = updated(alice.social(&alice_token, send("Bob", 3)).await?)?;
+        assert_ne!(next.request_id, id);
+        assert_eq!(
+            updated(
+                bob.social(&bob_token, resolve(next.request_id, Resolution::Accept))
+                    .await?
+            )?
+            .relationship,
+            Relationship::Friend
+        );
+        next.request_id
+    } else {
+        assert_eq!(accepted, Relationship::Friend);
+        id
+    };
+    let friends = alice.social_directory("Alice", &alice_token).await?;
+    assert_eq!(friends.len(), 1);
+    assert_eq!(friends[0].relationship, Relationship::Friend);
+    assert_eq!(
+        bob.social_directory("Bob", &bob_token).await?[0].relationship,
+        Relationship::Friend
+    );
+    drop(current);
+    drop(legacy);
+    api.stop()?;
+    assert_eq!(
+        alice.saved_social_directory("Alice")?,
+        Some(friends.clone())
+    );
+    let _api = Api::start(&binary, root.path(), bound).await?;
+    assert_eq!(
+        alice.social_directory("Alice", &alice_token).await?,
+        friends
+    );
+    assert_eq!(
+        updated(
+            bob.social(&bob_token, resolve(friend_id, Resolution::Remove))
+                .await?
+        )?
+        .relationship,
+        Relationship::Removed
+    );
+    let next = updated(alice.social(&alice_token, send("Bob", 4)).await?)?;
+    assert_eq!(
+        updated(
+            bob.social(&bob_token, resolve(next.request_id, Resolution::Decline))
+                .await?
+        )?
+        .relationship,
+        Relationship::Declined
+    );
+    let replay = updated(alice.social(&alice_token, send("Bob", 4)).await?)?;
+    assert_eq!(replay.request_id, next.request_id);
+    assert_eq!(replay.relationship, Relationship::Declined);
+    assert!(bob.social_directory("Bob", &bob_token).await?.is_empty());
+    Ok(())
+}
+
+fn send(username: &str, operation: u8) -> SocialAction {
+    SocialAction::Send {
+        username: username.into(),
+        client_op_id: [operation; 16],
+    }
+}
+
+fn resolve(request_id: [u8; 16], action: Resolution) -> SocialAction {
+    SocialAction::Resolve { request_id, action }
+}
+
+fn updated(result: SocialResult) -> Result<Contact> {
+    match result {
+        SocialResult::Updated(contact) => Ok(contact),
+        other => anyhow::bail!("unexpected Friends result: {other:?}"),
+    }
+}
+
 const TEST_PASSWORD: &str = "only-for-vox-resume-smoke-65!";
 
 async fn register(client: &Client, username: &str, outbox: &Path) -> Result<String> {
+    let email = format!("{}@example.test", username.to_ascii_lowercase());
+    let recipient = format!("To: {email}");
     let Outcome::VerificationRequired { verification, .. } = client
         .call(Operation::Register {
             username: username.into(),
-            email: format!("{username}@example.test"),
+            email,
             password: TEST_PASSWORD.into(),
         })
         .await?
@@ -251,6 +419,9 @@ async fn register(client: &Client, username: &str, outbox: &Path) -> Result<Stri
                 let entry = entry?;
                 if entry.path().extension().is_some_and(|ext| ext != "tmp") {
                     let message = fs::read_to_string(entry.path())?;
+                    if !message.lines().any(|line| line.trim() == recipient) {
+                        continue;
+                    }
                     if let Some(code) = message.lines().rev().map(str::trim).find(|line| {
                         line.len() == 6 && line.bytes().all(|byte| byte.is_ascii_digit())
                     }) {

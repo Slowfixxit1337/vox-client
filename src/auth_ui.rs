@@ -17,6 +17,7 @@ use tokio::runtime::Handle;
 use vox_protocol::auth::{AuthError, Operation, Outcome, TwoFactorAction};
 
 mod devices;
+mod friends;
 mod two_factor;
 const BACKGROUND: u32 = 0x020617;
 const FIELD: u32 = 0x0f172a;
@@ -153,11 +154,13 @@ struct AuthView {
     status: Option<&'static str>,
     device_subscription: Option<gpui_kit::Task<()>>,
     live_devices: Option<crate::auth_net::DeviceSnapshot>,
+    social: friends::SocialView,
     _subscriptions: Vec<Subscription>,
 }
 
 impl AuthView {
     fn new(client: Client, runtime: Handle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let social = friends::SocialView::new(window, cx);
         let login = cx.new(|cx| InputState::new(window, cx).placeholder("Login"));
         let username = cx.new(|cx| InputState::new(window, cx).placeholder("Login"));
         let email = cx.new(|cx| InputState::new(window, cx).placeholder("Mail"));
@@ -191,6 +194,14 @@ impl AuthView {
             .new(|cx| InputState::new(window, cx).placeholder("Fingerprint from the other device"));
         let otp = cx.new(|cx| OtpState::new(6, window, cx));
         let subscriptions = vec![
+            cx.subscribe_in(&social.target, window, |view, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    view.send_friend_request(window, cx);
+                }
+            }),
+            cx.subscribe_in(&social.search, window, |_, _, _: &InputEvent, _, cx| {
+                cx.notify()
+            }),
             cx.subscribe_in(&password, window, |view, _, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. })
                     && !matches!(view.screen, Screen::AccountSettings(_))
@@ -239,6 +250,7 @@ impl AuthView {
                             }
                             cx.notify();
                         }
+                        view.refresh_friends_if_due(window, cx);
                     })
                     .is_err()
                 {
@@ -266,6 +278,7 @@ impl AuthView {
             status: None,
             device_subscription: None,
             live_devices: None,
+            social,
             _subscriptions: subscriptions,
         }
     }
@@ -298,6 +311,7 @@ impl AuthView {
         if matches!(screen, Screen::SignIn) {
             self.device_subscription = None;
             self.live_devices = None;
+            self.social.reset(window, cx);
         }
         self.screen = screen;
         self.status = None;
@@ -314,6 +328,7 @@ impl AuthView {
         self.reset_link
             .update(cx, |link, cx| link.set_value("", window, cx));
         self.focus(window, cx);
+        self.refresh_friends(window, cx);
         cx.notify();
     }
 
@@ -1189,32 +1204,6 @@ impl AuthView {
         )
     }
 
-    fn friends(&self, session: &Session, cx: &mut Context<Self>) -> AnyElement {
-        let account = format!("@{}", session.username);
-        self.layout(
-            "Friends",
-            LOGO,
-            div()
-                .mt(px(40.))
-                .text_center()
-                .child("No friends yet.")
-                .child(div().mt(px(20.)).child(
-                    link("account-settings", "Account settings", self.busy).on_click(cx.listener(
-                        |view, _, window, cx| {
-                            if let Screen::Friends(session) = &view.screen {
-                                view.switch(Screen::AccountSettings(session.clone()), window, cx);
-                            }
-                        },
-                    )),
-                ))
-                .into_any_element(),
-            primary("sign-out", "Sign out", self.busy)
-                .on_click(cx.listener(|view, _, window, cx| view.sign_out(window, cx)))
-                .into_any_element(),
-            Some(account.into()),
-        )
-    }
-
     fn account_settings(&self, session: &Session, cx: &mut Context<Self>) -> AnyElement {
         let body = div()
             .mt(px(30.))
@@ -1369,7 +1358,7 @@ impl Render for AuthView {
             Screen::RequestPasswordReset => self.password_recovery(false, cx),
             Screen::ResetPassword => self.password_recovery(true, cx),
             Screen::Confirmation(verification) => self.confirmation(verification, window, cx),
-            Screen::Friends(session) => self.friends(session, cx),
+            Screen::Friends(session) => self.friends(session, window, cx),
             Screen::AccountSettings(session) => self.account_settings(session, cx),
             Screen::Devices(_, panel) => self.device_panel(panel, cx),
             Screen::FactorSettings(_)

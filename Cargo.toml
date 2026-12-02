@@ -14,7 +14,7 @@ desktop = ["dep:gpui-kit", "dep:async-channel", "dep:image", "dep:raw-window-han
 webrtc = ["dep:libwebrtc"]
 
 [dependencies]
-vox-protocol = { git = "https://github.com/Slowfixxit1337/vox-protocol.git", rev = "0afb43ed42fe400f839796656dd6f829782162b0" }
+vox-protocol = { git = "https://github.com/Slowfixxit1337/vox-protocol.git", rev = "7c39b3d70628efe9504067930fb5e9318d01bd7c" }
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 toml = "1.0"
@@ -51,6 +51,7 @@ raw-window-handle = { version = "0.6", optional = true }
 windows-core = { version = "=0.62.2", optional = true }
 windows = { version = "=0.62.2", optional = true, features = [
     "Foundation",
+    "UI_ViewManagement",
     "Graphics_Capture",
     "Graphics_DirectX_Direct3D11",
     "Security_Authorization_AppCapabilityAccess",

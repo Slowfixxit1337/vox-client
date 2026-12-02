@@ -178,8 +178,20 @@ impl DeviceStore {
     }
 
     pub(super) fn save_subscription(&self, bytes: &[u8]) -> Result<()> {
-        let ciphertext = protect(bytes, &self.protection_entropy(b"account-events"), true)?;
-        super::write_atomic(&self.base.join("events.dpapi"), ciphertext.bytes()?)
+        self.replace("events.dpapi", b"account-events", bytes)
+    }
+
+    pub(super) fn read_social(&self) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.read(&self.base.join("friends.dpapi"), b"friends")
+    }
+
+    pub(super) fn save_social(&self, bytes: &[u8]) -> Result<()> {
+        self.replace("friends.dpapi", b"friends", bytes)
+    }
+
+    fn replace(&self, file: &str, purpose: &[u8], bytes: &[u8]) -> Result<()> {
+        let ciphertext = protect(bytes, &self.protection_entropy(purpose), true)?;
+        super::write_atomic(&self.base.join(file), ciphertext.bytes()?)
     }
 
     fn identity(&self) -> Result<Identity> {

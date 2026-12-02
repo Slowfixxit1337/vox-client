@@ -25,6 +25,7 @@ use windows::{
 };
 
 mod devices;
+mod social;
 mod subscriptions;
 pub use devices::{DeviceSnapshot, TrustState};
 

@@ -1,5 +1,5 @@
 use super::{Client, devices::DeviceStore};
-use crate::{Socket, open, receive_binary, response};
+use crate::{Socket, open_with_optional, receive_binary, response};
 use anyhow::{Context, Result, ensure};
 use futures_util::SinkExt;
 use rand::{TryRng, rngs::SysRng};
@@ -10,8 +10,8 @@ use tokio::{
 };
 use tokio_tungstenite::tungstenite::{self, Message as WsMessage};
 use vox_protocol::{
-    AccountChange, AccountEvents, AccountSnapshot, CAP_ACCOUNT_EVENTS, CAP_FRAME_E2EE, ErrorCode,
-    GetAccountSnapshot, MINOR, Message, ProtocolError, Resume, SnapshotRequired,
+    AccountChange, AccountEvents, AccountSnapshot, CAP_ACCOUNT_EVENTS, CAP_FRAME_E2EE, CAP_SOCIAL,
+    ErrorCode, GetAccountSnapshot, MINOR, Message, ProtocolError, Resume, SnapshotRequired,
     auth::DeviceRecord, decode, encode,
 };
 use zeroize::Zeroizing;
@@ -82,10 +82,11 @@ impl Client {
     }
 
     async fn open_subscription(&self) -> Result<Socket> {
-        open(
+        open_with_optional(
             format!("wss://{}/v1/subscriptions", self.address.authority()),
             self.tls.clone(),
             CAP_FRAME_E2EE | CAP_ACCOUNT_EVENTS,
+            CAP_SOCIAL,
         )
         .await
     }
@@ -171,9 +172,10 @@ impl Checkpoint {
                 next.cursor.sequence.checked_add(1) == Some(event.sequence),
                 "non-contiguous Vox event batch"
             );
-            let AccountChange::DeviceDirectoryChanged { devices } = event.change;
-            validate_directory(&devices)?;
-            next.devices = devices;
+            if let AccountChange::DeviceDirectoryChanged { devices } = event.change {
+                validate_directory(&devices)?;
+                next.devices = devices;
+            }
             next.cursor.sequence = event.sequence;
         }
         Ok((next.cursor != state.cursor).then_some(next))

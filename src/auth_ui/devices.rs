@@ -60,38 +60,43 @@ impl AuthView {
         let client = self.client.clone();
         let runtime = self.runtime.clone();
         self.device_subscription = Some(cx.spawn_in(window, async move |view, cx| {
+            let mut last_devices = None;
             while receiver.changed().await.is_ok() {
                 let raw: Option<vox_protocol::AccountSnapshot> =
                     receiver.borrow_and_update().clone();
-                let snapshot = match raw {
-                    Some(raw) => {
-                        let client = client.clone();
-                        let username = username.clone();
-                        let Ok(Ok(snapshot)) = runtime
-                            .spawn_blocking(move || client.project_devices(&username, raw.devices))
-                            .await
-                        else {
-                            continue;
-                        };
-                        Some(snapshot)
-                    }
-                    None => None,
+                let Some(raw) = raw else {
+                    let _ = view.update_in(cx, |view, window, cx| {
+                        view.switch(Screen::SignIn, window, cx);
+                        view.status = Some("Your Vox session has expired.");
+                    });
+                    break;
                 };
                 if view
+                    .update_in(cx, |view, window, cx| view.refresh_friends(window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+                if last_devices.as_ref() == Some(&raw.devices) {
+                    continue;
+                }
+                let worker_client = client.clone();
+                let worker_user = username.clone();
+                let devices = raw.devices.clone();
+                let Ok(Ok(snapshot)) = runtime
+                    .spawn_blocking(move || worker_client.project_devices(&worker_user, devices))
+                    .await
+                else {
+                    continue;
+                };
+                last_devices = Some(raw.devices);
+                if view
                     .update_in(cx, |view, _, cx| {
-                        view.live_devices.clone_from(&snapshot);
+                        view.live_devices = Some(snapshot.clone());
                         if let Screen::Devices(_, panel) = &mut view.screen {
                             panel.live_revision += 1;
-                            match snapshot {
-                                Some(snapshot) => {
-                                    panel.show_snapshot(snapshot);
-                                    panel.error = None;
-                                }
-                                None => {
-                                    panel.snapshot = None;
-                                    panel.error = Some("Your Vox session has expired.".into());
-                                }
-                            }
+                            panel.show_snapshot(snapshot);
+                            panel.error = None;
                             cx.notify();
                         }
                     })
