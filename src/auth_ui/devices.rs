@@ -7,6 +7,31 @@ pub(super) struct DevicePanel {
     selected: usize,
     error: Option<String>,
     confirm_revoke: bool,
+    live_revision: u64,
+}
+
+impl DevicePanel {
+    pub(super) fn with_snapshot(snapshot: Option<DeviceSnapshot>) -> Self {
+        Self {
+            snapshot,
+            ..Self::default()
+        }
+    }
+
+    fn show_snapshot(&mut self, snapshot: DeviceSnapshot) {
+        let previous = self
+            .snapshot
+            .as_ref()
+            .and_then(|old| old.entries.get(self.selected))
+            .map(|entry| entry.id);
+        self.selected = previous
+            .and_then(|id| snapshot.entries.iter().position(|entry| entry.id == id))
+            .unwrap_or(0);
+        if previous != snapshot.entries.get(self.selected).map(|entry| entry.id) {
+            self.confirm_revoke = false;
+        }
+        self.snapshot = Some(snapshot);
+    }
 }
 
 pub(super) enum DeviceAction {
@@ -16,6 +41,68 @@ pub(super) enum DeviceAction {
 }
 
 impl AuthView {
+    pub(super) fn subscribe_devices(
+        &mut self,
+        username: &str,
+        token: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (updates, mut receiver) = tokio::sync::watch::channel(None);
+        let client = self.client.clone();
+        let username = username.to_owned();
+        let worker_user = username.clone();
+        let token = token.to_owned();
+        self.runtime.spawn(async move {
+            client.subscribe_devices(&worker_user, token, updates).await;
+        });
+        self.live_devices = None;
+        let client = self.client.clone();
+        let runtime = self.runtime.clone();
+        self.device_subscription = Some(cx.spawn_in(window, async move |view, cx| {
+            while receiver.changed().await.is_ok() {
+                let raw: Option<vox_protocol::AccountSnapshot> =
+                    receiver.borrow_and_update().clone();
+                let snapshot = match raw {
+                    Some(raw) => {
+                        let client = client.clone();
+                        let username = username.clone();
+                        let Ok(Ok(snapshot)) = runtime
+                            .spawn_blocking(move || client.project_devices(&username, raw.devices))
+                            .await
+                        else {
+                            continue;
+                        };
+                        Some(snapshot)
+                    }
+                    None => None,
+                };
+                if view
+                    .update_in(cx, |view, _, cx| {
+                        view.live_devices.clone_from(&snapshot);
+                        if let Screen::Devices(_, panel) = &mut view.screen {
+                            panel.live_revision += 1;
+                            match snapshot {
+                                Some(snapshot) => {
+                                    panel.show_snapshot(snapshot);
+                                    panel.error = None;
+                                }
+                                None => {
+                                    panel.snapshot = None;
+                                    panel.error = Some("Your Vox session has expired.".into());
+                                }
+                            }
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
     pub(super) fn load_devices(
         &mut self,
         action: DeviceAction,
@@ -31,6 +118,7 @@ impl AuthView {
         self.busy = true;
         panel.error = None;
         panel.confirm_revoke = false;
+        let live_revision = panel.live_revision;
         let session = session.clone();
         let client = self.client.clone();
         let task = self.runtime.spawn(async move {
@@ -61,24 +149,29 @@ impl AuthView {
                 };
                 match result {
                     Ok(Ok(snapshot)) => {
-                        let previous = panel
-                            .snapshot
-                            .as_ref()
-                            .and_then(|old| old.entries.get(panel.selected))
-                            .map(|entry| entry.id);
-                        panel.selected = previous
-                            .and_then(|id| snapshot.entries.iter().position(|entry| entry.id == id))
-                            .unwrap_or(0);
-                        panel.snapshot = Some(snapshot);
+                        if panel.live_revision == live_revision {
+                            panel.show_snapshot(snapshot);
+                        } else if let Some(current) = &mut panel.snapshot {
+                            // A concurrent Verify can add a pin while the live directory changes.
+                            for entry in &mut current.entries {
+                                if entry.state == TrustState::Unverified
+                                    && snapshot.entries.iter().any(|verified| {
+                                        verified.state == TrustState::Verified
+                                            && verified.id == entry.id
+                                            && verified.fingerprint == entry.fingerprint
+                                    })
+                                {
+                                    entry.state = TrustState::Verified;
+                                }
+                            }
+                        }
                         view.device_fingerprint
                             .update(cx, |value, cx| value.set_value("", window, cx));
                     }
                     Ok(Err(error)) => {
-                        panel.snapshot = None;
                         panel.error = Some(error.to_string());
                     }
                     Err(_) => {
-                        panel.snapshot = None;
                         panel.error = Some("Could not load Vox devices.".into());
                     }
                 }

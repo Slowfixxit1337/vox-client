@@ -3,7 +3,7 @@ use rand::{TryRng, rngs::SysRng};
 use std::{
     fs,
     io::{ErrorKind, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     slice,
     time::Duration,
 };
@@ -25,6 +25,7 @@ use windows::{
 };
 
 mod devices;
+mod subscriptions;
 pub use devices::{DeviceSnapshot, TrustState};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -123,29 +124,7 @@ impl Client {
     pub fn remember_session(&self, token: &str) -> Result<()> {
         validate_token(token)?;
         let ciphertext = protect(token.as_bytes(), self.address.authority().as_bytes(), true)?;
-        let parent = self
-            .session
-            .parent()
-            .context("missing Vox session folder")?;
-        fs::create_dir_all(parent)?;
-        let mut nonce = [0; 12];
-        SysRng
-            .try_fill_bytes(&mut nonce)
-            .map_err(|error| anyhow::anyhow!("Windows random source failed: {error}"))?;
-        let temporary = parent.join(format!("{}.tmp", hex::encode(nonce)));
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        let written = file
-            .write_all(ciphertext.bytes()?)
-            .and_then(|()| file.sync_all());
-        drop(file);
-        let result = written.and_then(|()| fs::rename(&temporary, &self.session));
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result.context("saving the Vox session")
+        write_atomic(&self.session, ciphertext.bytes()?).context("saving the Vox session")
     }
 
     pub fn clear_session(&self) -> Result<()> {
@@ -155,6 +134,27 @@ impl Client {
             Err(error) => Err(error).context("removing the Vox session"),
         }
     }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().context("missing Vox profile folder")?;
+    fs::create_dir_all(parent)?;
+    let mut nonce = [0; 12];
+    SysRng
+        .try_fill_bytes(&mut nonce)
+        .map_err(|error| anyhow::anyhow!("Windows random source failed: {error}"))?;
+    let temporary = parent.join(format!("{}.tmp", hex::encode(nonce)));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result.map_err(Into::into)
 }
 
 fn validate_token(token: &str) -> Result<()> {

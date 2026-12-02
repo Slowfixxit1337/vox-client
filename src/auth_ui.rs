@@ -151,6 +151,8 @@ struct AuthView {
     otp: Entity<OtpState>,
     busy: bool,
     status: Option<&'static str>,
+    device_subscription: Option<gpui_kit::Task<()>>,
+    live_devices: Option<crate::auth_net::DeviceSnapshot>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -262,6 +264,8 @@ impl AuthView {
             otp,
             busy: false,
             status: None,
+            device_subscription: None,
+            live_devices: None,
             _subscriptions: subscriptions,
         }
     }
@@ -291,6 +295,10 @@ impl AuthView {
     }
 
     fn switch(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(screen, Screen::SignIn) {
+            self.device_subscription = None;
+            self.live_devices = None;
+        }
         self.screen = screen;
         self.status = None;
         self.password
@@ -786,6 +794,7 @@ impl AuthView {
                 self.runtime.spawn(async move {
                     let _ = account.register_device(&device_user, &device_session).await;
                 });
+                self.subscribe_devices(&username, &session, window, cx);
                 self.switch(
                     Screen::Friends(Session {
                         username,
@@ -1262,11 +1271,9 @@ impl AuthView {
                 link("account-devices", "Devices", self.busy).on_click(cx.listener(
                     |view, _, window, cx| {
                         if let Screen::AccountSettings(session) = &view.screen {
-                            view.switch(
-                                Screen::Devices(session.clone(), devices::DevicePanel::default()),
-                                window,
-                                cx,
-                            );
+                            let panel =
+                                devices::DevicePanel::with_snapshot(view.live_devices.clone());
+                            view.switch(Screen::Devices(session.clone(), panel), window, cx);
                             view.load_devices(devices::DeviceAction::Refresh, window, cx);
                         }
                     },

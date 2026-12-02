@@ -25,17 +25,19 @@ pub enum TrustState {
     Missing,
 }
 
+#[derive(Clone)]
 pub struct DeviceEntry {
     pub id: [u8; 16],
     pub fingerprint: String,
     pub state: TrustState,
 }
 
+#[derive(Clone)]
 pub struct DeviceSnapshot {
     pub entries: Vec<DeviceEntry>,
 }
 
-struct DeviceStore {
+pub(super) struct DeviceStore {
     base: PathBuf,
     entropy: Vec<u8>,
 }
@@ -83,6 +85,14 @@ impl Client {
             Outcome::Rejected { code, .. } => bail!("Vox rejected the device directory: {code:?}"),
             _ => bail!("Unexpected Vox directory response"),
         };
+        self.project_devices(username, records)
+    }
+
+    pub(crate) fn project_devices(
+        &self,
+        username: &str,
+        records: Vec<DeviceRecord>,
+    ) -> Result<DeviceSnapshot> {
         let store = self.device_store(username)?;
         store.snapshot(username, &store.identity()?, records)
     }
@@ -137,7 +147,7 @@ impl Client {
         }
     }
 
-    fn device_store(&self, username: &str) -> Result<DeviceStore> {
+    pub(super) fn device_store(&self, username: &str) -> Result<DeviceStore> {
         let mut entropy = b"vox/windows/account-devices/v1\0".to_vec();
         entropy.extend_from_slice(self.address.authority().as_bytes());
         entropy.push(0);
@@ -163,6 +173,15 @@ impl Identity {
 }
 
 impl DeviceStore {
+    pub(super) fn read_subscription(&self) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.read(&self.base.join("events.dpapi"), b"account-events")
+    }
+
+    pub(super) fn save_subscription(&self, bytes: &[u8]) -> Result<()> {
+        let ciphertext = protect(bytes, &self.protection_entropy(b"account-events"), true)?;
+        super::write_atomic(&self.base.join("events.dpapi"), ciphertext.bytes()?)
+    }
+
     fn identity(&self) -> Result<Identity> {
         let path = self.base.join("identity.dpapi");
         if self.read(&path, b"identity")?.is_none() {
