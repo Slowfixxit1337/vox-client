@@ -14,7 +14,7 @@ desktop = ["dep:gpui-kit", "dep:async-channel", "dep:image", "dep:raw-window-han
 webrtc = ["dep:libwebrtc"]
 
 [dependencies]
-vox-protocol = { git = "https://github.com/Slowfixxit1337/vox-protocol.git", rev = "d71ae79789734f313ca4916b025ec603584d3c2c" }
+vox-protocol = { git = "https://github.com/Slowfixxit1337/vox-protocol.git", rev = "a72c68f71a5d90b8e6ccf2cc5686ea1313512e3f" }
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 toml = "1.0"

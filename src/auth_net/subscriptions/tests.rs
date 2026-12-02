@@ -10,7 +10,10 @@ use vox_protocol::{
     EventCursor,
     auth::{Operation, Outcome},
     presence::PublicPresence,
-    social::{Contact, Relationship, Resolution, SocialAction, SocialError, SocialResult},
+    social::{
+        Contact, PrivacyAction, PrivacyResult, Relationship, Resolution, SocialAction, SocialError,
+        SocialResult,
+    },
 };
 
 #[test]
@@ -530,17 +533,65 @@ async fn wss_presence_is_private_and_tracks_each_connection() -> Result<()> {
             .await?
             .is_some()
     );
-    alice
-        .social(
-            &alice_token,
-            resolve(request.request_id, Resolution::Remove),
-        )
-        .await?;
+    assert_eq!(
+        alice
+            .contact_privacy(
+                &alice_token,
+                PrivacyAction::Block {
+                    username: "@Bob".into()
+                }
+            )
+            .await?,
+        PrivacyResult::Updated
+    );
     assert!(
         presence_sample(&mut alice_ws, &mut alice_id, &alice_token)
             .await?
             .friends
             .is_empty()
+    );
+    assert_eq!(
+        alice
+            .contact_privacy(&alice_token, PrivacyAction::ListBlocks)
+            .await?,
+        PrivacyResult::BlockedContacts(vec!["Bob".into()])
+    );
+    assert_eq!(
+        bob.contact_privacy(&bob_token, PrivacyAction::ListBlocks)
+            .await?,
+        PrivacyResult::BlockedContacts(vec![])
+    );
+    for (client, session, peer) in [(&alice, &alice_token, "Bob"), (&bob, &bob_token, "Alice")] {
+        assert_eq!(
+            client.social(session, send(peer, 45)).await?,
+            SocialResult::Rejected(SocialError::Unavailable)
+        );
+    }
+    assert_eq!(
+        bob.social(&bob_token, resolve(request.request_id, Resolution::Accept))
+            .await?,
+        SocialResult::Rejected(SocialError::Unavailable)
+    );
+    assert_eq!(
+        alice
+            .contact_privacy(
+                &alice_token,
+                PrivacyAction::Unblock {
+                    username: "Bob".into()
+                }
+            )
+            .await?,
+        PrivacyResult::Updated
+    );
+    assert!(
+        alice
+            .social_directory("Alice", &alice_token)
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        updated(alice.social(&alice_token, send("Bob", 46)).await?)?.relationship,
+        Relationship::Outgoing
     );
     Ok(())
 }
@@ -556,6 +607,484 @@ async fn sign_in(client: &Client, username: &str) -> Result<String> {
         Outcome::Authenticated { session, .. } => Ok(session),
         _ => anyhow::bail!("sign-in did not create a session"),
     }
+}
+
+#[tokio::test]
+#[ignore = "requires VOX_TEST_EVENTS_API and VOX_TEST_EVENTS_TLS"]
+async fn wss_communities_admit_once_and_recheck_channel_access() -> Result<()> {
+    use vox_protocol::community::{
+        Audience, ChannelKind, CommunityAction as Action, CommunityError, CommunityResult as Reply,
+        Reaction, Role,
+    };
+
+    let (root, binary, bound, mut api) = fixture().await?;
+    let owner = client_at(root.path(), bound, "owner")?;
+    let first = client_at(root.path(), bound, "first")?;
+    let second = client_at(root.path(), bound, "second")?;
+    let outbox = root.path().join("mail");
+    let owner_session = register(&owner, "Owner", &outbox).await?;
+    let first_session = register(&first, "First", &outbox).await?;
+    let second_session = register(&second, "Second", &outbox).await?;
+    let create = Action::Create {
+        name: "Test community".into(),
+        rules: "Welcome. Read the rules.".into(),
+        client_op_id: [5; 16],
+    };
+    let Reply::Opened(view) = owner.community(&owner_session, create.clone()).await? else {
+        anyhow::bail!("community was not created")
+    };
+    assert_eq!(
+        owner.community(&owner_session, create).await?,
+        Reply::Opened(view.clone())
+    );
+    let community = view.membership.id;
+    let general = view
+        .channels
+        .iter()
+        .find(|ch| ch.kind == ChannelKind::Text)
+        .context("missing text channel")?
+        .id;
+    assert!(view.channels.iter().any(|ch| ch.kind == ChannelKind::Voice));
+    let Reply::Invite(invite) = owner
+        .community(
+            &owner_session,
+            Action::CreateInvite {
+                community,
+                max_uses: Some(1),
+                lifetime_seconds: 600,
+            },
+        )
+        .await?
+    else {
+        anyhow::bail!("invite was not created")
+    };
+    let code = invite.code;
+    assert_eq!(
+        first
+            .community(&first_session, Action::PreviewInvite { code })
+            .await?,
+        Reply::InvitePreview {
+            name: "Test community".into()
+        }
+    );
+    let (one, two) = tokio::join!(
+        first.community(&first_session, Action::Join { code }),
+        second.community(&second_session, Action::Join { code }),
+    );
+    let (guest, session, name, outsider, outsider_session, joined) = match (one?, two?) {
+        (Reply::Opened(view), Reply::Rejected(CommunityError::Unavailable)) => (
+            &first,
+            &first_session,
+            "First",
+            &second,
+            &second_session,
+            view,
+        ),
+        (Reply::Rejected(CommunityError::Unavailable), Reply::Opened(view)) => (
+            &second,
+            &second_session,
+            "Second",
+            &first,
+            &first_session,
+            view,
+        ),
+        _ => anyhow::bail!("single-use invite must admit exactly one account"),
+    };
+    let post = Action::Post {
+        channel: general,
+        body: "Searchable text".into(),
+        reply_to: None,
+        client_op_id: [7; 16],
+    };
+    assert_eq!(
+        guest.community(session, post.clone()).await?,
+        Reply::Rejected(CommunityError::RulesRequired)
+    );
+    guest
+        .community(
+            session,
+            Action::AcceptRules {
+                community,
+                version: joined.rules_version,
+            },
+        )
+        .await?;
+    let Reply::Posted(message) = guest.community(session, post.clone()).await? else {
+        anyhow::bail!("message not accepted")
+    };
+    assert_eq!(
+        guest.community(session, post).await?,
+        Reply::Posted(message)
+    );
+    let Reply::Messages(found) = owner
+        .community(
+            &owner_session,
+            Action::Search {
+                channel: general,
+                query: "searchable".into(),
+            },
+        )
+        .await?
+    else {
+        anyhow::bail!("missing search reply")
+    };
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, message);
+    let Reply::Opened(view) = owner
+        .community(
+            &owner_session,
+            Action::CreateChannel {
+                community,
+                name: "staff".into(),
+                kind: ChannelKind::Text,
+                audience: Audience::Moderators,
+            },
+        )
+        .await?
+    else {
+        anyhow::bail!("missing staff channel")
+    };
+    let staff = view
+        .channels
+        .iter()
+        .find(|ch| ch.name == "staff")
+        .context("missing private channel")?
+        .id;
+    assert_eq!(
+        guest
+            .community(
+                session,
+                Action::History {
+                    channel: staff,
+                    before: None
+                }
+            )
+            .await?,
+        Reply::Rejected(CommunityError::Unavailable)
+    );
+    owner
+        .community(
+            &owner_session,
+            Action::SetRole {
+                community,
+                username: name.into(),
+                role: Role::Moderator,
+            },
+        )
+        .await?;
+    assert!(matches!(
+        guest
+            .community(
+                session,
+                Action::History {
+                    channel: staff,
+                    before: None
+                }
+            )
+            .await?,
+        Reply::Messages(_)
+    ));
+
+    api.stop()?;
+    let _api = Api::start(&binary, root.path(), bound).await?;
+    assert!(
+        matches!(owner.community(&owner_session,Action::Inbox).await?, Reply::Inbox(entries) if entries.len()==1 && entries[0].channel==general && entries[0].unread==1)
+    );
+    owner
+        .community(
+            &owner_session,
+            Action::MarkRead {
+                channel: general,
+                through: message,
+            },
+        )
+        .await?;
+    assert!(
+        matches!(owner.community(&owner_session,Action::Inbox).await?, Reply::Inbox(entries) if entries.is_empty())
+    );
+    assert!(
+        matches!(guest.community(session,Action::History {channel:general,before:None}).await?,
+        Reply::Messages(rows) if rows.len()==1 && rows[0].id==message)
+    );
+    assert_eq!(
+        guest
+            .community(
+                session,
+                Action::Edit {
+                    channel: general,
+                    message,
+                    body: "Edited".into()
+                }
+            )
+            .await?,
+        Reply::Updated
+    );
+    assert!(
+        matches!(owner.community(&owner_session,Action::History {channel:general,before:None}).await?,
+        Reply::Messages(rows) if rows[0].edited && rows[0].body.as_deref()==Some("Edited"))
+    );
+    let like = Action::SetReaction {
+        channel: general,
+        message,
+        reaction: Reaction::Like,
+        active: true,
+    };
+    for _ in 0..2 {
+        assert!(
+            matches!(owner.community(&owner_session,like.clone()).await?,Reply::Marks(marks) if marks.liked && marks.likes==1)
+        );
+    }
+    assert!(
+        matches!(guest.community(session,Action::Marks{channel:general,message}).await?,Reply::Marks(marks) if !marks.liked && marks.likes==1)
+    );
+    assert!(
+        matches!(owner.community(&owner_session,Action::SetPinned{channel:general,message,pinned:true}).await?,Reply::Marks(marks) if marks.pinned)
+    );
+    assert!(
+        matches!(guest.community(session,Action::Pinned{channel:general}).await?,Reply::Messages(rows) if rows.len()==1 && rows[0].id==message)
+    );
+    assert!(
+        matches!(owner.community(&owner_session,Action::SetReaction{channel:general,message,reaction:Reaction::Like,active:false}).await?,Reply::Marks(marks) if !marks.liked && marks.likes==0)
+    );
+    for _ in 0..25 {
+        assert!(matches!(
+            owner.community(&owner_session, Action::Inbox).await?,
+            Reply::Inbox(_)
+        ));
+    }
+    owner
+        .contact_privacy(
+            &owner_session,
+            PrivacyAction::Block {
+                username: name.into(),
+            },
+        )
+        .await?;
+    assert!(
+        matches!(owner.community(&owner_session,Action::History {channel:general,before:None}).await?,
+        Reply::Messages(rows) if rows.len()==1 && rows[0].body.is_none())
+    );
+    assert!(
+        matches!(owner.community(&owner_session,Action::Search {channel:general,query:"Edited".into()}).await?,
+        Reply::Messages(rows) if rows.is_empty())
+    );
+    owner
+        .contact_privacy(
+            &owner_session,
+            PrivacyAction::Unblock {
+                username: name.into(),
+            },
+        )
+        .await?;
+    assert_eq!(
+        guest
+            .community(
+                session,
+                Action::RemoveMember {
+                    community,
+                    username: "Owner".into()
+                }
+            )
+            .await?,
+        Reply::Rejected(CommunityError::Forbidden)
+    );
+    assert!(matches!(
+        owner
+            .community(
+                &owner_session,
+                Action::Post {
+                    channel: staff,
+                    body: "Staff only".into(),
+                    reply_to: None,
+                    client_op_id: [18; 16]
+                }
+            )
+            .await?,
+        Reply::Posted(_)
+    ));
+    assert!(
+        matches!(guest.community(session,Action::Inbox).await?, Reply::Inbox(entries) if entries.iter().any(|entry|entry.channel==staff))
+    );
+    owner
+        .community(
+            &owner_session,
+            Action::SetRole {
+                community,
+                username: name.into(),
+                role: Role::Member,
+            },
+        )
+        .await?;
+    assert_eq!(
+        guest
+            .community(
+                session,
+                Action::SetPinned {
+                    channel: general,
+                    message,
+                    pinned: false
+                }
+            )
+            .await?,
+        Reply::Rejected(CommunityError::Forbidden)
+    );
+    assert!(
+        matches!(guest.community(session,Action::Inbox).await?, Reply::Inbox(entries) if entries.iter().all(|entry|entry.channel!=staff))
+    );
+    assert_eq!(
+        guest
+            .community(
+                session,
+                Action::History {
+                    channel: staff,
+                    before: None
+                }
+            )
+            .await?,
+        Reply::Rejected(CommunityError::Unavailable)
+    );
+    let Reply::Invite(revoked) = owner
+        .community(
+            &owner_session,
+            Action::CreateInvite {
+                community,
+                max_uses: None,
+                lifetime_seconds: 600,
+            },
+        )
+        .await?
+    else {
+        anyhow::bail!("missing second invite")
+    };
+    owner
+        .community(
+            &owner_session,
+            Action::RevokeInvite {
+                community,
+                code: revoked.code,
+            },
+        )
+        .await?;
+    assert_eq!(
+        outsider
+            .community(outsider_session, Action::Join { code: revoked.code })
+            .await?,
+        Reply::Rejected(CommunityError::Unavailable)
+    );
+    assert_eq!(
+        outsider
+            .community(
+                outsider_session,
+                Action::History {
+                    channel: general,
+                    before: None
+                }
+            )
+            .await?,
+        Reply::Rejected(CommunityError::Unavailable)
+    );
+    assert_eq!(
+        owner
+            .community(
+                &owner_session,
+                Action::RemoveMember {
+                    community,
+                    username: name.into()
+                }
+            )
+            .await?,
+        Reply::Updated
+    );
+    assert_eq!(
+        guest
+            .community(
+                session,
+                Action::History {
+                    channel: general,
+                    before: None
+                }
+            )
+            .await?,
+        Reply::Rejected(CommunityError::Unavailable)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires VOX_TEST_EVENTS_API and VOX_TEST_EVENTS_TLS"]
+async fn wss_direct_requests_follow_privacy_and_blocks() -> Result<()> {
+    use vox_protocol::direct::{
+        Decision, DirectAction as Action, DirectResult as Reply, DmPolicy, RequestState,
+    };
+
+    let (root, _, bound, _api) = fixture().await?;
+    let alice = client_at(root.path(), bound, "alice")?;
+    let bob = client_at(root.path(), bound, "bob")?;
+    let mail = root.path().join("mail");
+    let a = register(&alice, "Alice", &mail).await?;
+    let b = register(&bob, "Bob", &mail).await?;
+    let request = Action::Request {
+        username: "@bob".into(),
+        client_op_id: [3; 16],
+    };
+    assert_eq!(
+        alice.direct_request(&a, request.clone()).await?,
+        Reply::Rejected(SocialError::Unavailable)
+    );
+    assert_eq!(
+        bob.direct_request(&b, Action::SetPolicy(DmPolicy::AllowRequests))
+            .await?,
+        Reply::PolicySet
+    );
+    let Reply::Updated(sent) = alice.direct_request(&a, request.clone()).await? else {
+        anyhow::bail!("missing chat request")
+    };
+    assert_eq!(sent.state, RequestState::Outgoing);
+    assert_eq!(
+        alice.direct_request(&a, request.clone()).await?,
+        Reply::Updated(sent.clone())
+    );
+    assert!(
+        matches!(bob.direct_request(&b,Action::List).await?,Reply::Directory {policy:DmPolicy::AllowRequests,requests}
+        if requests.len()==1 && requests[0].state==RequestState::Incoming && requests[0].id==sent.id)
+    );
+    let accepted = bob
+        .direct_request(
+            &b,
+            Action::Resolve {
+                id: sent.id,
+                decision: Decision::Accept,
+            },
+        )
+        .await?;
+    assert!(
+        matches!(accepted,Reply::Updated(ref current) if current.state==RequestState::Accepted)
+    );
+    bob.contact_privacy(
+        &b,
+        PrivacyAction::Block {
+            username: "Alice".into(),
+        },
+    )
+    .await?;
+    assert!(
+        matches!(alice.direct_request(&a,Action::List).await?,Reply::Directory {requests,..} if requests.is_empty())
+    );
+    assert_eq!(
+        alice.direct_request(&a, request.clone()).await?,
+        Reply::Rejected(SocialError::Unavailable)
+    );
+    bob.contact_privacy(
+        &b,
+        PrivacyAction::Unblock {
+            username: "Alice".into(),
+        },
+    )
+    .await?;
+    assert!(
+        matches!(alice.direct_request(&a,request).await?,Reply::Updated(current) if current.state==RequestState::Canceled)
+    );
+    Ok(())
 }
 
 async fn presence_sample(

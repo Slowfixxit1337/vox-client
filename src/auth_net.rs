@@ -24,7 +24,9 @@ use windows::{
     core::PCWSTR,
 };
 
+mod community;
 mod devices;
+mod direct;
 mod social;
 mod subscriptions;
 pub use devices::{DeviceSnapshot, TrustState};

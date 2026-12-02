@@ -76,7 +76,12 @@ impl AuthView {
                     break;
                 };
                 if view
-                    .update_in(cx, |view, window, cx| view.refresh_friends(window, cx))
+                    .update_in(cx, |view, window, cx| {
+                        view.refresh_friends(window, cx);
+                        view.refresh_community(window, cx);
+                        view.refresh_community_badge(window, cx);
+                        view.refresh_direct(window, cx);
+                    })
                     .is_err()
                 {
                     break;

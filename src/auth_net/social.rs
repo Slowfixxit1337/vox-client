@@ -4,10 +4,28 @@ use vox_protocol::{
     MINOR,
     auth::{AuthReply, Operation, Outcome},
     encode,
-    social::{Contact, Relationship, SocialAction, SocialResult},
+    social::{Contact, PrivacyAction, PrivacyResult, Relationship, SocialAction, SocialResult},
 };
 
 impl Client {
+    pub(crate) async fn contact_privacy(
+        &self,
+        session: &str,
+        action: PrivacyAction,
+    ) -> Result<PrivacyResult> {
+        match self
+            .call(Operation::ContactPrivacy {
+                session: session.into(),
+                action,
+            })
+            .await?
+        {
+            Outcome::ContactPrivacy(result) => Ok(result),
+            Outcome::Rejected { code, .. } => bail!("Vox rejected this operation: {code:?}"),
+            _ => bail!("Unexpected Vox Privacy response"),
+        }
+    }
+
     pub(crate) async fn social(&self, session: &str, action: SocialAction) -> Result<SocialResult> {
         match self
             .call(Operation::Social {

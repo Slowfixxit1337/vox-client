@@ -1,5 +1,8 @@
 use super::*;
+mod community;
+mod direct;
 mod presence;
+mod privacy;
 use presence::PresenceView;
 use rand::{TryRng, rngs::SysRng};
 use vox_protocol::social::{
@@ -17,6 +20,9 @@ enum Section {
     Friends,
     Requests,
     AddFriend,
+    Privacy,
+    Communities,
+    ChatRequests,
 }
 
 impl Section {
@@ -25,6 +31,9 @@ impl Section {
             Self::Friends => "Friends",
             Self::Requests => "Requests",
             Self::AddFriend => "Add Friend",
+            Self::Privacy => "Privacy",
+            Self::Communities => "Communities",
+            Self::ChatRequests => "Chat Requests",
         }
     }
 
@@ -57,6 +66,9 @@ pub(super) struct SocialView {
     request_direction: Relationship,
     selected_request: Option<[u8; 16]>,
     presence: PresenceView,
+    privacy: privacy::PrivacyView,
+    community: community::Communities,
+    direct: direct::DirectView,
 }
 
 impl SocialView {
@@ -71,6 +83,9 @@ impl SocialView {
             request_direction: Relationship::Incoming,
             selected_request: None,
             presence: PresenceView::default(),
+            privacy: privacy::PrivacyView::new(window, cx),
+            community: community::Communities::new(window, cx),
+            direct: direct::DirectView::new(window, cx),
         }
     }
 
@@ -82,6 +97,9 @@ impl SocialView {
         self.request_direction = Relationship::Incoming;
         self.selected_request = None;
         self.presence = PresenceView::default();
+        self.privacy.reset(window, cx);
+        self.community.reset(window, cx);
+        self.direct.reset(window, cx);
         self.search
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.target
@@ -120,6 +138,15 @@ impl AuthView {
                     .read(cx)
                     .focus_handle(cx)
                     .focus(window, cx);
+            }
+            if section == Section::Privacy {
+                self.load_privacy(window, cx);
+            }
+            if section == Section::Communities {
+                self.refresh_community(window, cx);
+            }
+            if section == Section::ChatRequests {
+                self.refresh_direct(window, cx);
             }
             cx.notify();
         }
@@ -323,23 +350,40 @@ impl AuthView {
                             .bg(rgb(0x0a0a0a)),
                     )
                     .children(
-                        [Section::Friends, Section::Requests, Section::AddFriend]
-                            .into_iter()
-                            .map(|tab| {
-                                Button::new(tab.label())
-                                    .h(px(ROW_HEIGHT))
-                                    .w_full()
-                                    .rounded(px(9.))
-                                    .text_sm()
-                                    .text_color(rgb(TEXT))
-                                    .focus_visible(|button| {
-                                        button.border_1().border_color(rgb(AMBER))
-                                    })
-                                    .child(tab.label())
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.select_social(tab, window, cx)
-                                    }))
-                            }),
+                        [
+                            Section::Friends,
+                            Section::Requests,
+                            Section::AddFriend,
+                            Section::Privacy,
+                            Section::Communities,
+                            Section::ChatRequests,
+                        ]
+                        .into_iter()
+                        .map(|tab| {
+                            Button::new(tab.label())
+                                .h(px(ROW_HEIGHT))
+                                .w_full()
+                                .rounded(px(9.))
+                                .text_sm()
+                                .text_color(rgb(TEXT))
+                                .focus_visible(|button| button.border_1().border_color(rgb(AMBER)))
+                                .child(
+                                    if tab == Section::Communities
+                                        && self.social.community.unread_channels() > 0
+                                    {
+                                        format!(
+                                            "{} · {}",
+                                            tab.label(),
+                                            self.social.community.unread_channels()
+                                        )
+                                    } else {
+                                        tab.label().to_owned()
+                                    },
+                                )
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.select_social(tab, window, cx)
+                                }))
+                        }),
                     ),
             )
             .child(div().flex_1())
@@ -361,6 +405,9 @@ impl AuthView {
             Section::Friends => self.friends_directory(cx),
             Section::Requests => self.friend_requests(cx),
             Section::AddFriend => self.add_friend(cx),
+            Section::Privacy => self.privacy_panel(cx),
+            Section::Communities => self.community_panel(&session.username, cx),
+            Section::ChatRequests => self.direct_panel(cx),
         };
         div()
             .size_full()
@@ -609,14 +656,22 @@ impl AuthView {
                     );
             }
             Relationship::Friend => {
-                actions = actions.child(
-                    button(format!("remove-{}", hex::encode(id)), "Remove", disabled).on_click(
-                        cx.listener(move |view, _, _, cx| {
-                            view.social.directory.confirm_removal = Some(id);
-                            cx.notify();
-                        }),
-                    ),
-                );
+                let username = contact.username.clone();
+                actions =
+                    actions
+                        .child(
+                            button(format!("remove-{}", hex::encode(id)), "Remove", disabled)
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.social.directory.confirm_removal = Some(id);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            button(format!("block-{}", hex::encode(id)), "Block", disabled)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.confirm_block(&username, window, cx);
+                                })),
+                        );
             }
             _ => {}
         }
