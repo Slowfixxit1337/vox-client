@@ -120,6 +120,14 @@ impl AuthView {
                             presence.menu_open = false;
                         }
                         if connection_changed {
+                            if presence.snapshot.is_none() {
+                                view.hide_direct_history();
+                                view.hide_group_history();
+                                view.social.clear_previews();
+                            } else {
+                                view.refresh_direct(window, cx);
+                                view.refresh_groups(window, cx);
+                            }
                             view.refresh_friends(window, cx);
                         }
                         cx.notify();

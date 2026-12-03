@@ -85,6 +85,20 @@ impl Client {
         id: Id,
         text: Option<String>,
     ) -> Result<GroupChat> {
+        self.sync_group_chat_with_cache(owner, session, id, text, None)
+            .await
+    }
+
+    pub(crate) async fn sync_group_chat_with_cache(
+        &self,
+        owner: &str,
+        session: &str,
+        id: Id,
+        text: Option<String>,
+        cached: Option<tokio::sync::oneshot::Sender<Vec<DirectMessage>>>,
+    ) -> Result<GroupChat> {
+        let local = self.chat_write_lock(owner, true, id);
+        let _local = local.lock().await;
         let mut view = self.open_group(session, id).await?;
         let store = self.device_store(owner)?;
         let identity = store.identity()?;
@@ -148,6 +162,11 @@ impl Client {
             state.cursor = 0;
             state.pending = None;
             state.package = None;
+        }
+        if let Some(cached) = cached
+            && !state.messages.is_empty()
+        {
+            let _ = cached.send(state.messages.clone());
         }
         let config = MlsGroupCreateConfig::builder()
             .ciphersuite(SUITE)

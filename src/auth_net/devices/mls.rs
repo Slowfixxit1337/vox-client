@@ -19,7 +19,7 @@ pub(crate) struct DirectChat {
     pub(crate) new_inbound: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct DirectMessage {
     pub mine: bool,
     pub text: String,
@@ -54,7 +54,7 @@ impl Client {
                 continue;
             }
             if self
-                .sync_bound_direct_chat(owner, session, &request, None)
+                .sync_bound_direct_chat(owner, session, &request, None, None)
                 .await
                 .is_ok_and(|chat| chat.new_inbound)
             {
@@ -77,7 +77,7 @@ impl Client {
             .find(|request| request.id == id)
             .context("This chat is no longer available")?;
         let chat = self
-            .sync_bound_direct_chat(owner, session, &request, None)
+            .sync_bound_direct_chat(owner, session, &request, None, None)
             .await?;
         ensure!(chat.ready, "The chat's secure session is unavailable");
         Ok((request, chat))
@@ -102,8 +102,20 @@ impl Client {
         request: &DirectRequest,
         text: Option<String>,
     ) -> Result<DirectChat> {
-        self.register_device(owner, session).await?;
-        self.sync_bound_direct_chat(owner, session, request, text)
+        self.sync_direct_chat_with_cache(owner, session, request, text, None)
+            .await
+    }
+
+    pub(crate) async fn sync_direct_chat_with_cache(
+        &self,
+        owner: &str,
+        session: &str,
+        request: &DirectRequest,
+        text: Option<String>,
+        cached: Option<tokio::sync::oneshot::Sender<Vec<DirectMessage>>>,
+    ) -> Result<DirectChat> {
+        self.ensure_device_registered(owner, session).await?;
+        self.sync_bound_direct_chat(owner, session, request, text, cached)
             .await
     }
 
@@ -113,7 +125,10 @@ impl Client {
         session: &str,
         request: &DirectRequest,
         text: Option<String>,
+        mut cached: Option<tokio::sync::oneshot::Sender<Vec<DirectMessage>>>,
     ) -> Result<DirectChat> {
+        let local = self.chat_write_lock(owner, false, request.id);
+        let _local = local.lock().await;
         let own = self.bound_device_catalog(owner, session).await?;
         ensure!(
             own.entries
@@ -208,6 +223,11 @@ impl Client {
                 else {
                     bail!("Can't read this secure chat");
                 };
+                if let Some(cached) = cached.take()
+                    && !state.messages.is_empty()
+                {
+                    let _ = cached.send(state.messages.clone());
+                }
                 let count = packets.len();
                 for packet in packets {
                     ensure!(

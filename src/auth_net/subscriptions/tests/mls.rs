@@ -835,15 +835,21 @@ async fn wss_direct_chat_reopens_and_keeps_mls_state() -> anyhow::Result<()> {
     );
 
     api.stop()?;
-    let _api = Api::start(&binary, root.path(), bound).await?;
+    let mut api = Api::start(&binary, root.path(), bound).await?;
     let bob = client_at(root.path(), bound, "bob-chat")?;
     let received = bob.sync_direct_chat("Bob", &b, &b_request, None).await?;
     assert_eq!(received.messages.len(), 1);
     assert!(!received.messages[0].mine);
     assert_eq!(received.messages[0].text, secret);
+    let (cached, cached_messages) = tokio::sync::oneshot::channel();
     let answer = "reply from the reopened Windows profile";
-    bob.sync_direct_chat("Bob", &b, &b_request, Some(answer.into()))
-        .await?;
+    tokio::try_join!(
+        bob.sync_direct_chat_with_cache("Bob", &b, &b_request, None, Some(cached)),
+        bob.sync_direct_chat("Bob", &b, &b_request, Some(answer.into())),
+    )?;
+    let cached = cached_messages.await?;
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].text, secret);
     let alice = client_at(root.path(), bound, "alice-chat")?;
     let reopened = alice
         .sync_direct_chat("Alice", &a, &a_request, None)
@@ -877,6 +883,14 @@ async fn wss_direct_chat_reopens_and_keeps_mls_state() -> anyhow::Result<()> {
     bob.download_attachment(&b, scope, &received_file, &saved)
         .await?;
     assert_eq!(fs::read(saved)?, picture);
+    let preview = bob
+        .attachment_thumbnail("Bob", &b, scope, &received_file)
+        .await?;
+    assert_eq!(preview.dimensions(), (1, 1));
+    let warm = bob
+        .attachment_thumbnail("Bob", &b, scope, &received_file)
+        .await?;
+    assert_eq!(warm, preview);
 
     use crate::auth_net::archive::{Entry, RecoveryKey};
     use sha2::{Digest, Sha256};
@@ -910,6 +924,8 @@ async fn wss_direct_chat_reopens_and_keeps_mls_state() -> anyhow::Result<()> {
         "after archive boundary"
     );
 
+    api.stop()?;
+    let _api = Api::start(&binary, root.path(), bound).await?;
     let bob_other = client_at(root.path(), bound, "bob-chat-other")?;
     let other_session = sign_in(&bob_other, "Bob").await?;
     let catalog = bob_other.device_catalog("Bob", &other_session).await?;
@@ -923,6 +939,18 @@ async fn wss_direct_chat_reopens_and_keeps_mls_state() -> anyhow::Result<()> {
             .is_err()
     );
     assert!(!denied_path.exists());
+    assert!(
+        bob.attachment_thumbnail("Bob", &b, scope, &received_file)
+            .await
+            .is_err()
+    );
+    let (cached, cached_messages) = tokio::sync::oneshot::channel();
+    assert!(
+        bob.sync_direct_chat_with_cache("Bob", &b, &b_request, None, Some(cached))
+            .await
+            .is_err()
+    );
+    assert!(cached_messages.await.is_err());
     assert!(bob.open_notified_dm("Bob", &b, b_request.id).await.is_err());
     let snapshot = bob_other.import_dm_archive("Bob", portable.path(), &imported_key)?;
     assert_eq!(snapshot.entries.len(), 3);

@@ -107,13 +107,15 @@ pub fn show(client: Client) {
 
 // Clip the native backdrop and pointer hit area to the same continuous corners
 // as card.svg. GPUI paints the antialiased edge inside this physical-pixel region.
-fn clip_card(window: &Window) {
-    let Ok(RawWindowHandle::Win32(handle)) =
-        HasWindowHandle::window_handle(window).map(|handle| handle.as_raw())
+fn native_window(window: &Window) -> Option<HWND> {
+    let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
     else {
-        return;
+        return None;
     };
-    let hwnd = HWND(handle.hwnd.get() as _);
+    Some(HWND(handle.hwnd.get() as _))
+}
+
+fn clip_card(hwnd: HWND, scale: f32) {
     let mut client = RECT::default();
     let mut frame = RECT::default();
     let mut origin = POINT::default();
@@ -129,7 +131,7 @@ fn clip_card(window: &Window) {
         return;
     }
     let mut points = Vec::new();
-    let radius = 36. * window.scale_factor();
+    let radius = 36. * scale;
     for corner in 0..4 {
         for step in 0..=24 {
             let t = step as f32 / 24.;
@@ -268,8 +270,13 @@ impl AuthView {
         let device_fingerprint = cx
             .new(|cx| InputState::new(window, cx).placeholder("Fingerprint from the other device"));
         let otp = cx.new(|cx| OtpState::new(6, window, cx));
-        clip_card(window);
-        let mut shape_size = (window.viewport_size(), window.scale_factor());
+        let scale = window.scale_factor();
+        if let Some(hwnd) = native_window(window) {
+            cx.foreground_executor()
+                .spawn(async move { clip_card(hwnd, scale) })
+                .detach();
+        }
+        let mut shape_size = (window.viewport_size(), scale);
         let subscriptions = vec![
             cx.observe_window_activation(window, |view, window, cx| {
                 if window.is_window_active() {
@@ -287,12 +294,16 @@ impl AuthView {
             cx.subscribe_in(&social.search, window, |_, _, _: &InputEvent, _, cx| {
                 cx.notify()
             }),
-            cx.observe_window_bounds(window, move |view, window, _| {
+            cx.observe_window_bounds(window, move |view, window, cx| {
                 let size = (window.viewport_size(), window.scale_factor());
                 if size != shape_size {
                     shape_size = size;
-                    if !matches!(view.screen, Screen::Friends(_)) {
-                        clip_card(window);
+                    if !matches!(view.screen, Screen::Friends(_))
+                        && let Some(hwnd) = native_window(window)
+                    {
+                        cx.foreground_executor()
+                            .spawn(async move { clip_card(hwnd, size.1) })
+                            .detach();
                     }
                 }
             }),
@@ -412,10 +423,15 @@ impl AuthView {
             self.social.reset(window, cx);
         }
         self.screen = screen;
-        if was_friends != show_friends {
-            window.defer(cx, move |window, _| {
-                friends::place_window(window, show_friends)
-            });
+        if was_friends != show_friends
+            && let Some(hwnd) = native_window(window)
+        {
+            let scale = window.scale_factor();
+            // SetWindowPos sends WM_SIZE synchronously. GPUI must be able to
+            // borrow the window again when its native resize callback runs.
+            cx.foreground_executor()
+                .spawn(async move { friends::place_window(hwnd, scale, show_friends) })
+                .detach();
         }
         self.status = None;
         self.password
@@ -432,6 +448,11 @@ impl AuthView {
             .update(cx, |link, cx| link.set_value("", window, cx));
         self.focus(window, cx);
         self.refresh_friends(window, cx);
+        if show_friends && !was_friends {
+            self.refresh_direct(window, cx);
+            self.refresh_groups(window, cx);
+            self.refresh_community(window, cx);
+        }
         cx.notify();
     }
 
@@ -910,7 +931,9 @@ impl AuthView {
                 let device_user = username.clone();
                 let device_session = session.clone();
                 self.runtime.spawn(async move {
-                    let _ = account.register_device(&device_user, &device_session).await;
+                    let _ = account
+                        .ensure_device_registered(&device_user, &device_session)
+                        .await;
                 });
                 self.subscribe_devices(&username, &session, window, cx);
                 self.switch(

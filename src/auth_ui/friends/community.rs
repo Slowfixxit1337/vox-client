@@ -17,6 +17,9 @@ struct State {
     editing: Option<u64>,
     problem: Option<&'static str>,
     busy: bool,
+    posting: bool,
+    queued_post: Option<CommunityAction>,
+    queued_community: Option<CommunityId>,
     management: bool,
     filter: Option<CommunityAction>,
     queued: bool,
@@ -45,6 +48,8 @@ pub(super) struct Communities {
     voice: Option<VoiceUi>,
     #[cfg(feature = "webrtc")]
     voice_revision: u64,
+    #[cfg(feature = "webrtc")]
+    audio_selection: crate::voice::AudioSelection,
 }
 
 #[cfg(feature = "webrtc")]
@@ -54,6 +59,9 @@ struct VoiceUi {
     status: crate::auth_net::VoiceStatus,
     abort: tokio::task::AbortHandle,
     muted: tokio::sync::watch::Sender<bool>,
+    selection: tokio::sync::watch::Sender<crate::voice::AudioSelection>,
+    devices: crate::voice::AudioDevices,
+    audio_open: bool,
 }
 
 #[cfg(feature = "webrtc")]
@@ -93,6 +101,8 @@ impl Communities {
             voice: None,
             #[cfg(feature = "webrtc")]
             voice_revision: 0,
+            #[cfg(feature = "webrtc")]
+            audio_selection: Default::default(),
         }
     }
 
@@ -102,6 +112,7 @@ impl Communities {
         {
             self.voice = None;
             self.voice_revision += 1;
+            self.audio_selection = Default::default();
         }
         for field in [
             &self.name,
@@ -179,9 +190,21 @@ impl AuthView {
         let client = self.client.clone();
         let (status, mut updates) = tokio::sync::watch::channel(VoiceStatus::Connecting);
         let (muted, mute_updates) = tokio::sync::watch::channel(false);
+        let (selection, selection_updates) =
+            tokio::sync::watch::channel(community.audio_selection.clone());
+        let (audio_status, mut audio_updates) =
+            tokio::sync::watch::channel(crate::voice::AudioDevices::default());
         let mut task = self.runtime.spawn(async move {
             client
-                .run_voice(&owner, &token, target, status, mute_updates)
+                .run_voice(
+                    &owner,
+                    &token,
+                    target,
+                    status,
+                    mute_updates,
+                    selection_updates,
+                    audio_status,
+                )
                 .await
         });
         community.voice = Some(VoiceUi {
@@ -190,6 +213,9 @@ impl AuthView {
             status: VoiceStatus::Connecting,
             abort: task.abort_handle(),
             muted,
+            selection,
+            devices: Default::default(),
+            audio_open: false,
         });
         cx.spawn_in(window, async move |view, cx| {
             loop {
@@ -207,6 +233,17 @@ impl AuthView {
                             }
                         });
                         break;
+                    }
+                    Ok(()) = audio_updates.changed() => {
+                        let devices = audio_updates.borrow_and_update().clone();
+                        let _ = view.update_in(cx, |view, _, cx| {
+                            let community = &mut view.social.community;
+                            if community.voice_revision == revision && let Some(voice) = &mut community.voice {
+                                community.audio_selection = devices.selected.clone();
+                                voice.devices = devices;
+                                cx.notify();
+                            }
+                        });
                     }
                     Ok(()) = updates.changed() => {
                         let next = *updates.borrow_and_update();
@@ -254,45 +291,69 @@ impl AuthView {
             Some(
                 div()
                     .flex()
-                    .items_center()
+                    .flex_col()
                     .gap(px(6.))
-                    .child(format!("{} · {}", voice.name, status))
+                    .children(voice.devices.error)
+                    .when(voice.audio_open, |panel| {
+                        panel
+                            .child(self.voice_device_choices(voice, true, cx))
+                            .child(self.voice_device_choices(voice, false, cx))
+                    })
                     .child(
-                        button(
-                            "mute-community-voice",
-                            if *voice.muted.borrow() {
-                                "Unmute"
-                            } else {
-                                "Mute"
-                            },
-                            false,
-                        )
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            if let Some(voice) = &view.social.community.voice {
-                                let muted = *voice.muted.borrow();
-                                voice.muted.send_replace(!muted);
-                                cx.notify();
-                            }
-                        })),
-                    )
-                    .child(
-                        button(
-                            "leave-community-voice",
-                            if direct { "End call" } else { "Leave voice" },
-                            direct && self.social.calls.busy,
-                        )
-                        .on_click(cx.listener(
-                            move |view, _, window, cx| {
-                                view.stop_voice_room(room, cx);
-                                if direct {
-                                    view.call_action(
-                                        vox_protocol::calls::CallAction::End { id: room },
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            },
-                        )),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(format!("{} · {}", voice.name, status))
+                            .child(
+                                button("voice-audio-devices", "Audio devices", false).on_click(
+                                    cx.listener(|view, _, _, cx| {
+                                        if let Some(voice) = &mut view.social.community.voice {
+                                            voice.audio_open = !voice.audio_open;
+                                            cx.notify();
+                                        }
+                                    }),
+                                ),
+                            )
+                            .child(
+                                button(
+                                    "mute-community-voice",
+                                    if *voice.muted.borrow() {
+                                        "Unmute"
+                                    } else {
+                                        "Mute"
+                                    },
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    |view, _, _, cx| {
+                                        if let Some(voice) = &view.social.community.voice {
+                                            let muted = *voice.muted.borrow();
+                                            voice.muted.send_replace(!muted);
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            )
+                            .child(
+                                button(
+                                    "leave-community-voice",
+                                    if direct { "End call" } else { "Leave voice" },
+                                    direct && self.social.calls.busy,
+                                )
+                                .on_click(cx.listener(
+                                    move |view, _, window, cx| {
+                                        view.stop_voice_room(room, cx);
+                                        if direct {
+                                            view.call_action(
+                                                vox_protocol::calls::CallAction::End { id: room },
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    },
+                                )),
+                            ),
                     )
                     .into_any_element(),
             )
@@ -302,6 +363,61 @@ impl AuthView {
             let _ = cx;
             None
         }
+    }
+
+    #[cfg(feature = "webrtc")]
+    fn voice_device_choices(
+        &self,
+        voice: &VoiceUi,
+        input: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (label, devices, selected) = if input {
+            (
+                "Microphone",
+                &voice.devices.inputs,
+                &voice.devices.selected.input,
+            )
+        } else {
+            (
+                "Audio output",
+                &voice.devices.outputs,
+                &voice.devices.selected.output,
+            )
+        };
+        let choices = std::iter::once((None, "Windows default")).chain(
+            devices
+                .iter()
+                .map(|(id, name)| (Some(id.as_str()), name.as_str())),
+        );
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(4.))
+            .items_center()
+            .child(label)
+            .children(choices.map(|(id, name)| {
+                let id = id.map(str::to_owned);
+                button(
+                    format!("voice-{label}-{}", id.as_deref().unwrap_or("default")),
+                    "",
+                    false,
+                )
+                .when(*selected == id, |item| item.bg(rgb(LINE)))
+                .child(name.to_owned())
+                .on_click(cx.listener(move |view, _, _, _| {
+                    if let Some(voice) = &view.social.community.voice {
+                        voice.selection.send_modify(|current| {
+                            let target = if input {
+                                &mut current.input
+                            } else {
+                                &mut current.output
+                            };
+                            target.clone_from(&id);
+                        });
+                    }
+                }))
+            }))
     }
 
     fn open_linked_channel(
@@ -373,15 +489,17 @@ impl AuthView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.social.section != Section::Communities {
-            return;
-        }
+        let selected = self.social.section == Section::Communities;
         let state = &mut self.social.community.state;
         if state.busy {
             state.queued = true;
             return;
         }
-        let action = if state.inbox.is_some() {
+        let action = if !selected {
+            CommunityAction::List
+        } else if let Some(community) = state.queued_community.take() {
+            CommunityAction::Open { community }
+        } else if state.inbox.is_some() {
             CommunityAction::Inbox
         } else {
             state
@@ -408,6 +526,10 @@ impl AuthView {
             return;
         }
         state.busy = true;
+        state.posting = matches!(
+            &action,
+            CommunityAction::Post { .. } | CommunityAction::Edit { .. }
+        );
         state.problem = None;
         let token = session.token.clone();
         let client = self.client.clone();
@@ -423,6 +545,7 @@ impl AuthView {
                     return;
                 }
                 view.social.community.state.busy = false;
+                view.social.community.state.posting = false;
                 match result {
                     Ok(Ok(result)) => view.community_result(action, result, window, cx),
                     _ => {
@@ -432,8 +555,15 @@ impl AuthView {
                     }
                 }
                 let state = &mut view.social.community.state;
-                if !state.busy && std::mem::take(&mut state.queued) {
-                    view.refresh_community(window, cx);
+                if !state.busy {
+                    if let Some(action) = state.queued_post.take().filter(|action| {
+                        matches!(action, CommunityAction::Post { channel, .. } | CommunityAction::Edit { channel, .. }
+                            if Some(*channel) == state.channel)
+                    }) && view.social.section == Section::Communities {
+                        view.community_command(action, window, cx);
+                    } else if std::mem::take(&mut state.queued) {
+                        view.refresh_community(window, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -687,7 +817,45 @@ impl AuthView {
                 client_op_id: op,
             }
         };
+        if state.busy {
+            if !state.posting && state.queued_post.is_none() {
+                state.queued_post = Some(action);
+                cx.notify();
+            }
+            return;
+        }
         self.community_command(action, window, cx);
+    }
+
+    pub(super) fn community_rail(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        self.social
+            .community
+            .state
+            .memberships
+            .iter()
+            .map(|membership| {
+                let community = membership.id;
+                let name = membership.name.clone();
+                let initial = name.chars().next().unwrap_or('•').to_string();
+                button(
+                    format!("community-rail-{}", hex::encode(community)),
+                    "",
+                    false,
+                )
+                .accessibility_label(name)
+                .size(px(32.))
+                .child(initial)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.social.community.state.queued_community = Some(community);
+                    if view.social.section == Section::Communities {
+                        view.refresh_community(window, cx);
+                    } else {
+                        view.select_social(Section::Communities, window, cx);
+                    }
+                }))
+                .into_any_element()
+            })
+            .collect()
     }
 
     pub(super) fn community_panel(&self, account: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -1436,6 +1604,7 @@ impl AuthView {
                         .child(
                             Textarea::new(&community.draft)
                                 .aria_label("Channel message")
+                                .disabled(state.posting || state.queued_post.is_some())
                                 .appearance(false)
                                 .bg(rgb(FIELD))
                                 .rounded(px(8.))
@@ -1449,7 +1618,7 @@ impl AuthView {
                                 } else {
                                     "Send"
                                 },
-                                state.busy,
+                                state.posting || state.queued_post.is_some(),
                             )
                             .on_click(cx.listener(
                                 |view, _, window, cx| view.publish_community_message(window, cx),

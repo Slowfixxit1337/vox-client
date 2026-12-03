@@ -43,6 +43,23 @@ enum Input {
 
 pub(crate) struct PlatformAudio(PeerConnectionFactory);
 
+#[cfg(feature = "desktop")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AudioSelection {
+    pub input: Option<String>,
+    pub output: Option<String>,
+}
+
+#[cfg(feature = "desktop")]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AudioDevices {
+    pub inputs: Vec<(String, String)>,
+    pub outputs: Vec<(String, String)>,
+    pub selected: AudioSelection,
+    pub error: Option<&'static str>,
+    pub mic_running: bool,
+}
+
 impl PlatformAudio {
     pub(crate) fn prepare(factory: &PeerConnectionFactory) -> Result<Self> {
         ensure!(
@@ -61,13 +78,86 @@ impl PlatformAudio {
     }
 
     #[cfg(feature = "desktop")]
-    pub(crate) fn set_recording(&self, enabled: bool) {
+    pub(crate) fn set_recording(&self, enabled: bool) -> bool {
         self.0.set_adm_recording_enabled(enabled);
+        // The sender may have asked WebRTC to start before the MLS keys
+        // were ready. The ADM intentionally ignored that request.
+        !enabled || (self.0.init_recording() && self.0.start_recording())
     }
 
     #[cfg(feature = "desktop")]
-    pub(crate) fn start_playout(&self) {
+    pub(crate) fn start_playout(&self) -> bool {
         self.0.set_adm_playout_enabled(true);
+        self.0.init_playout() && self.0.start_playout()
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn select(
+        &self,
+        requested: &AudioSelection,
+        devices: &mut AudioDevices,
+        first: bool,
+    ) {
+        let factory = &self.0;
+        devices.inputs = (0..factory.recording_devices().max(0) as u16)
+            .map(|index| {
+                (
+                    factory.recording_device_guid(index),
+                    factory.recording_device_name(index),
+                )
+            })
+            .filter(|(id, name)| !id.is_empty() && !name.is_empty())
+            .collect();
+        devices.outputs = (0..factory.playout_devices().max(0) as u16)
+            .map(|index| {
+                (
+                    factory.playout_device_guid(index),
+                    factory.playout_device_name(index),
+                )
+            })
+            .filter(|(id, name)| !id.is_empty() && !name.is_empty())
+            .collect();
+        devices.error = None;
+        let default = "windows-default";
+        if first || requested.input != devices.selected.input {
+            let enabled = factory.adm_recording_enabled();
+            let stopped = !enabled || factory.stop_recording();
+            if stopped
+                && factory
+                    .set_recording_device_by_guid(requested.input.as_deref().unwrap_or(default))
+            {
+                devices.selected.input.clone_from(&requested.input);
+            } else {
+                let _ = factory.set_recording_device_by_guid(
+                    devices.selected.input.as_deref().unwrap_or(default),
+                );
+                devices.error = Some("Could not switch microphone.");
+            }
+            if stopped && enabled {
+                devices.mic_running = factory.init_recording() && factory.start_recording();
+                if !devices.mic_running {
+                    devices.error = Some("Could not start microphone.");
+                }
+            }
+        }
+        if first || requested.output != devices.selected.output {
+            let enabled = factory.adm_playout_enabled();
+            let stopped = !enabled || factory.stop_playout();
+            if stopped
+                && factory
+                    .set_playout_device_by_guid(requested.output.as_deref().unwrap_or(default))
+            {
+                devices.selected.output.clone_from(&requested.output);
+            } else {
+                let _ = factory.set_playout_device_by_guid(
+                    devices.selected.output.as_deref().unwrap_or(default),
+                );
+                devices.error = Some("Could not switch audio output.");
+            }
+            if stopped && enabled && !(factory.init_playout() && factory.start_playout()) {
+                devices.error = Some("Could not start audio output.");
+            }
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 use super::dm_notifications::Notifications;
 use super::*;
 use crate::auth_net::archive::{Archive, Entry, RecoveryKey};
-use crate::auth_net::{DeviceSnapshot, DirectChat, TrustState};
+use crate::auth_net::{DeviceSnapshot, DirectChat, DirectMessage, TrustState};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use std::sync::Arc;
 use vox_protocol::direct::{
@@ -14,6 +14,7 @@ pub(super) struct DirectView {
     message: Entity<TextareaState>,
     message_search: Entity<InputState>,
     requests: Vec<DirectRequest>,
+    chat_revision: u64,
     policy: Option<DmPolicy>,
     notice: Option<&'static str>,
     pending: Option<(String, [u8; 16])>,
@@ -36,8 +37,14 @@ pub(super) struct DirectView {
 struct ChatPanel {
     request: DirectRequest,
     snapshot: Option<DirectChat>,
+    cached: Vec<DirectMessage>,
+    revision: u64,
+    history_page: usize,
     busy: bool,
     refresh_queued: bool,
+    send_queued: bool,
+    file_queued: Option<std::path::PathBuf>,
+    sending: bool,
     notice: Option<&'static str>,
 }
 
@@ -87,6 +94,7 @@ impl DirectView {
             message,
             message_search,
             requests: Vec::new(),
+            chat_revision: 0,
             policy: None,
             notice: None,
             pending: None,
@@ -263,11 +271,18 @@ impl AuthView {
                 direct.notice = None;
                 match result {
                     Ok(Ok((request, snapshot))) => {
+                        direct.chat_revision += 1;
                         direct.chat = Some(ChatPanel {
+                            revision: direct.chat_revision,
+                            history_page: 0,
+                            cached: Vec::new(),
                             request,
                             snapshot: Some(snapshot),
                             busy: false,
                             refresh_queued: false,
+                            send_queued: false,
+                            file_queued: None,
+                            sending: false,
                             notice: None,
                         });
                     }
@@ -516,12 +531,15 @@ impl AuthView {
         if self.social.section != Section::ChatRequests {
             return;
         }
-        if !chat.busy
-            && chat
-                .snapshot
-                .as_ref()
-                .is_some_and(|chat| chat.ready && !chat.queued)
-        {
+        let ready = chat
+            .snapshot
+            .as_ref()
+            .is_some_and(|chat| chat.ready && !chat.queued);
+        if ready && chat.busy && !chat.sending && !chat.send_queued && chat.file_queued.is_none() {
+            chat.file_queued = Some(path);
+            chat.notice = Some("File queued while the chat updates.");
+            cx.notify();
+        } else if ready && !chat.busy {
             self.sync_secure_chat_inner(false, Some(path), window, cx);
         } else {
             chat.notice = Some("The chat is updating. Choose the file again when ready.");
@@ -557,6 +575,18 @@ impl AuthView {
         };
         if chat.busy {
             chat.refresh_queued |= !send && file.is_none();
+            if send
+                && !chat.sending
+                && chat.file_queued.is_none()
+                && chat
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.ready && !snapshot.queued)
+            {
+                chat.send_queued = true;
+                chat.notice = Some("Message queued while the chat updates.");
+                cx.notify();
+            }
             return;
         }
         let text = if send {
@@ -575,6 +605,7 @@ impl AuthView {
             None
         };
         chat.busy = true;
+        chat.sending = send || file.is_some();
         chat.notice = None;
         let request = chat.request.clone();
         let id = request.id;
@@ -583,6 +614,30 @@ impl AuthView {
         let token = session.token.clone();
         let generation = self.social.generation;
         let uploading = file.is_some();
+        let revision = chat.revision;
+        let (cached, cached_messages) = tokio::sync::oneshot::channel();
+        if chat.snapshot.is_none() {
+            cx.spawn_in(window, async move |view, cx| {
+                let Ok(messages) = cached_messages.await else {
+                    return;
+                };
+                let _ = view.update_in(cx, |view, window, cx| {
+                    if view.social.generation == generation
+                        && let Some(chat) = view
+                            .social
+                            .direct
+                            .chat
+                            .as_mut()
+                            .filter(|chat| chat.revision == revision && chat.busy)
+                    {
+                        chat.cached = messages;
+                        view.refresh_chat_previews(AttachmentScope::Direct(id), window, cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         let task = self.runtime.spawn(async move {
             let text = if let Some(file) = file {
                 let attachment = client
@@ -593,7 +648,7 @@ impl AuthView {
                 text
             };
             client
-                .sync_direct_chat(&owner, &token, &request, text)
+                .sync_direct_chat_with_cache(&owner, &token, &request, text, Some(cached))
                 .await
         });
         cx.spawn_in(window, async move |view, cx| {
@@ -603,10 +658,12 @@ impl AuthView {
                     return;
                 }
                 let direct = &mut view.social.direct;
-                let Some(chat) = direct.chat.as_mut().filter(|chat| chat.request.id == id) else {
+                let Some(chat) = direct.chat.as_mut().filter(|chat| chat.revision == revision) else {
                     return;
                 };
                 chat.busy = false;
+                chat.sending = false;
+                chat.cached.clear();
                 let refresh = std::mem::take(&mut chat.refresh_queued);
                 match result {
                     Ok(Ok(snapshot)) => {
@@ -620,11 +677,30 @@ impl AuthView {
                     }
                     _ => {
                         chat.snapshot = None;
-                        chat.notice = Some("Couldn't sync this chat. Check that the peer has one verified, active device and try again.");
+                        if chat.send_queued || chat.file_queued.is_some() {
+                            chat.file_queued = None;
+                            chat.send_queued = false;
+                            chat.notice = Some("Couldn't confirm chat access. Your queued message or file was not sent.");
+                        } else {
+                            chat.notice = Some("Couldn't sync this chat. Check that the peer has one verified, active device and try again.");
+                        }
                     }
                 }
-                if refresh {
-                    view.sync_secure_chat(false, window, cx);
+                view.refresh_chat_previews(AttachmentScope::Direct(id), window, cx);
+                let Some(chat) = view.social.direct.chat.as_mut().filter(|chat| chat.revision == revision) else { return; };
+                if (chat.send_queued || chat.file_queued.is_some())
+                    && chat.snapshot.as_ref().is_some_and(|snapshot| snapshot.ready && !snapshot.queued)
+                    && view.social.section == Section::ChatRequests
+                {
+                    let send = std::mem::take(&mut chat.send_queued);
+                    let file = chat.file_queued.take();
+                    chat.refresh_queued = refresh;
+                    view.sync_secure_chat_inner(send, file, window, cx);
+                } else {
+                    if chat.send_queued || chat.file_queued.is_some() {
+                        chat.notice = Some("Waiting for the chat to be ready to send.");
+                    }
+                    if refresh { view.sync_secure_chat(false, window, cx); }
                 }
                 cx.notify();
             });
@@ -706,6 +782,86 @@ impl AuthView {
         cx.notify();
     }
 
+    pub(super) fn hide_direct_history(&mut self) {
+        let direct = &mut self.social.direct;
+        if let Some(chat) = &mut direct.chat {
+            direct.chat_revision += 1;
+            chat.revision = direct.chat_revision;
+            chat.cached.clear();
+            chat.snapshot = None;
+            chat.busy = false;
+            chat.sending = false;
+            chat.send_queued = false;
+            chat.file_queued = None;
+            chat.refresh_queued = false;
+        }
+    }
+
+    pub(super) fn direct_history(&self, id: [u8; 16]) -> Option<&[DirectMessage]> {
+        self.social
+            .direct
+            .chat
+            .as_ref()
+            .filter(|chat| chat.request.id == id)
+            .and_then(|chat| {
+                chat.snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.messages.as_slice())
+                    .or_else(|| (!chat.cached.is_empty()).then_some(chat.cached.as_slice()))
+            })
+    }
+
+    pub(super) fn direct_sidebar(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        self.social
+            .direct
+            .requests
+            .iter()
+            .filter(|request| request.state == RequestState::Accepted)
+            .map(|request| {
+                let request = request.clone();
+                button(format!("sidebar-dm-{}", hex::encode(request.id)), "", false)
+                    .accessibility_label(format!("Open chat with {}", request.username))
+                    .child(div().truncate().child(format!("@{}", request.username)))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.select_social(Section::ChatRequests, window, cx);
+                        if view
+                            .social
+                            .direct
+                            .chat
+                            .as_ref()
+                            .is_some_and(|chat| chat.request.id == request.id)
+                        {
+                            return;
+                        }
+                        let direct = &mut view.social.direct;
+                        direct
+                            .message
+                            .update(cx, |field, cx| field.set_value("", window, cx));
+                        direct
+                            .message_search
+                            .update(cx, |field, cx| field.set_value("", window, cx));
+                        direct.archive = None;
+                        direct.chat_revision += 1;
+                        direct.chat = Some(ChatPanel {
+                            revision: direct.chat_revision,
+                            history_page: 0,
+                            cached: Vec::new(),
+                            request: request.clone(),
+                            snapshot: None,
+                            busy: false,
+                            refresh_queued: false,
+                            send_queued: false,
+                            file_queued: None,
+                            sending: false,
+                            notice: None,
+                        });
+                        view.sync_secure_chat(false, window, cx);
+                    }))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
     pub(super) fn open_chat_request(
         &mut self,
         username: Option<&str>,
@@ -727,7 +883,7 @@ impl AuthView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.social.section != Section::ChatRequests {
+        if !matches!(self.screen, Screen::Friends(_)) {
             return;
         }
         if self.social.direct.busy {
@@ -829,10 +985,22 @@ impl AuthView {
                     Ok(Ok(DirectResult::PolicySet)) => true,
                     Ok(Ok(DirectResult::Rejected(error))) => {
                         direct.notice = Some(social_error(error));
+                        if !mutation {
+                            view.hide_direct_history();
+                            view.social.clear_previews();
+                            cx.notify();
+                            return;
+                        }
                         false
                     }
                     _ => {
                         direct.notice = Some("Couldn't reach chat requests. Try again.");
+                        if !mutation {
+                            view.hide_direct_history();
+                            view.social.clear_previews();
+                            cx.notify();
+                            return;
+                        }
                         false
                     }
                 };
@@ -963,11 +1131,19 @@ impl AuthView {
                                     )
                                     .on_click(cx.listener(
                                         move |view, _, window, cx| {
-                                            view.social.direct.chat = Some(ChatPanel {
+                                            let direct = &mut view.social.direct;
+                                            direct.chat_revision += 1;
+                                            direct.chat = Some(ChatPanel {
+                                                revision: direct.chat_revision,
+                                                history_page: 0,
+                                                cached: Vec::new(),
                                                 request: chat_request.clone(),
                                                 snapshot: None,
                                                 busy: false,
                                                 refresh_queued: false,
+                                                send_queued: false,
+                                                file_queued: None,
+                                                sending: false,
                                                 notice: None,
                                             });
                                             view.sync_secure_chat(false, window, cx);
@@ -998,9 +1174,19 @@ impl AuthView {
             .as_ref()
             .is_some_and(|snapshot| snapshot.ready && !snapshot.queued);
         let message = direct.message.read(cx).value();
+        let history = chat
+            .snapshot
+            .as_ref()
+            .map_or(chat.cached.as_slice(), |snapshot| {
+                snapshot.messages.as_slice()
+            });
         let search = direct.message_search.read(cx).value().trim().to_lowercase();
-        let send_disabled =
-            !ready || chat.busy || message.trim().is_empty() || message.trim().len() > 1800;
+        let send_disabled = !ready
+            || chat.sending
+            || chat.send_queued
+            || chat.file_queued.is_some()
+            || message.trim().is_empty()
+            || message.trim().len() > 1800;
         div()
             .flex_1()
             .min_h_0()
@@ -1013,7 +1199,7 @@ impl AuthView {
                     .items_center()
                     .gap(px(6.))
                     .child(
-                        button("secure-chat-back", "Back to requests", chat.busy).on_click(
+                        button("secure-chat-back", "Back to requests", false).on_click(
                             cx.listener(|view, _, window, cx| {
                                 view.social.direct.chat = None;
                                 view.social
@@ -1054,60 +1240,96 @@ impl AuthView {
             )
             .children(chat.notice)
             .child(self.archive_controls(true, cx))
-            .when(chat.snapshot.is_some(), |panel| {
+            .when(!history.is_empty(), |panel| {
                 panel.child(social_input(&direct.message_search, "Search this chat"))
             })
             .when(chat.busy && chat.snapshot.is_none(), |panel| {
                 panel.child("Opening secure chat…")
             })
-            .children(chat.snapshot.as_ref().map(|snapshot| {
-                let messages: Vec<_> = snapshot
-                    .messages
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, message)| {
-                        search.is_empty()
-                            || match Attachment::from_message(&message.text) {
-                                Some(file) => file.name.to_lowercase().contains(&search),
-                                None => message.text.to_lowercase().contains(&search),
-                            }
-                    })
-                    .collect();
-                div()
-                    .id("direct-mls-history")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p(px(8.))
-                    .rounded(px(8.))
-                    .bg(rgb(PANEL))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .when(!snapshot.ready, |list| {
-                        list.child("Waiting for your peer to open this chat.")
-                    })
-                    .when(snapshot.queued, |list| {
-                        list.child("A secure packet is queued for delivery.")
-                    })
-                    .when(!search.is_empty() && messages.is_empty(), |list| {
-                        list.child("No matching messages.")
-                    })
-                    .children(messages.into_iter().map(|(index, message)| {
-                        div()
-                            .child(div().text_color(rgb(MUTED)).child(if message.mine {
-                                "You".to_owned()
-                            } else {
-                                format!("@{}", chat.request.username)
-                            }))
-                            .child(self.chat_message(
-                                index,
-                                &message.text,
-                                AttachmentScope::Direct(chat.request.id),
-                                cx,
-                            ))
-                    }))
-            }))
+            .when(chat.snapshot.is_some() || !history.is_empty(), |panel| {
+                panel.child({
+                    let messages: Vec<_> = history
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, message)| {
+                            search.is_empty()
+                                || match Attachment::from_message(&message.text) {
+                                    Some(file) => file.name.to_lowercase().contains(&search),
+                                    None => message.text.to_lowercase().contains(&search),
+                                }
+                        })
+                        .collect();
+                    let page = chat
+                        .history_page
+                        .min(messages.len().saturating_sub(1) / HISTORY_PAGE_SIZE);
+                    let range = history_page(messages.len(), page);
+                    let older = range.start != 0;
+                    let newer = range.end != messages.len();
+                    div()
+                        .id("direct-mls-history")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p(px(8.))
+                        .rounded(px(8.))
+                        .bg(rgb(PANEL))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .when(
+                            chat.snapshot
+                                .as_ref()
+                                .is_some_and(|snapshot| !snapshot.ready),
+                            |list| list.child("Waiting for your peer to open this chat."),
+                        )
+                        .when(
+                            chat.snapshot
+                                .as_ref()
+                                .is_some_and(|snapshot| snapshot.queued),
+                            |list| list.child("A secure packet is queued for delivery."),
+                        )
+                        .when(!search.is_empty() && messages.is_empty(), |list| {
+                            list.child("No matching messages.")
+                        })
+                        .when(older || newer, |list| {
+                            list.child(
+                                div().flex().gap(px(6.)).children(
+                                    [
+                                        ("dm-older", "Older", !older, page + 1),
+                                        ("dm-newer", "Newer", !newer, page.saturating_sub(1)),
+                                    ]
+                                    .map(
+                                        |(id, label, disabled, page)| {
+                                            button(id, label, disabled).on_click(cx.listener(
+                                                move |view, _, _, cx| {
+                                                    if let Some(chat) = &mut view.social.direct.chat
+                                                    {
+                                                        chat.history_page = page;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                        },
+                                    ),
+                                ),
+                            )
+                        })
+                        .children(messages[range].iter().copied().map(|(index, message)| {
+                            div()
+                                .child(div().text_color(rgb(MUTED)).child(if message.mine {
+                                    "You".to_owned()
+                                } else {
+                                    format!("@{}", chat.request.username)
+                                }))
+                                .child(self.chat_message(
+                                    index,
+                                    &message.text,
+                                    AttachmentScope::Direct(chat.request.id),
+                                    cx,
+                                ))
+                        }))
+                })
+            })
             .child(
                 div()
                     .flex()
@@ -1121,18 +1343,24 @@ impl AuthView {
                                 .bg(rgb(FIELD))
                                 .rounded(px(8.))
                                 .w_full()
-                                .disabled(!ready || chat.busy),
+                                .disabled(chat.sending || chat.send_queued),
                         ),
                     )
                     .child(
-                        button("secure-chat-attach", "Attach file", !ready || chat.busy).on_click(
-                            cx.listener({
-                                let id = chat.request.id;
-                                move |view, _, window, cx| {
-                                    view.pick_chat_file(AttachmentScope::Direct(id), window, cx)
-                                }
-                            }),
-                        ),
+                        button(
+                            "secure-chat-attach",
+                            "Attach file",
+                            !ready
+                                || chat.sending
+                                || chat.send_queued
+                                || chat.file_queued.is_some(),
+                        )
+                        .on_click(cx.listener({
+                            let id = chat.request.id;
+                            move |view, _, window, cx| {
+                                view.pick_chat_file(AttachmentScope::Direct(id), window, cx)
+                            }
+                        })),
                     )
                     .child(button("secure-chat-send", "Send", send_disabled).on_click(
                         cx.listener(|view, _, window, cx| view.sync_secure_chat(true, window, cx)),

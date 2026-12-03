@@ -1,10 +1,12 @@
 use anyhow::{Context, Result, ensure};
 use rand::{TryRng, rngs::SysRng};
 use std::{
+    collections::HashMap,
     fs,
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
     slice,
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::time::timeout;
@@ -32,8 +34,8 @@ mod direct;
 mod social;
 mod subscriptions;
 pub(crate) use attachments::Attachment;
-pub(crate) use devices::mls::DirectChat;
 pub(crate) use devices::mls::group::GroupChat;
+pub(crate) use devices::mls::{DirectChat, DirectMessage};
 #[cfg(feature = "webrtc")]
 pub(crate) use devices::voice::{VoiceStatus, VoiceTarget};
 pub use devices::{DeviceSnapshot, TrustState};
@@ -41,14 +43,39 @@ pub use devices::{DeviceSnapshot, TrustState};
 const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 const SESSION_FILE_LIMIT: usize = 16 * 1024;
 
+type ChatLockKey = (String, bool, [u8; 16]);
+type ChatLocks = Arc<Mutex<HashMap<ChatLockKey, Weak<tokio::sync::Mutex<()>>>>>;
+
 #[derive(Clone)]
 pub struct Client {
     address: DevAddress,
     tls: Option<Connector>,
     session: PathBuf,
+    chat_locks: ChatLocks,
+    enrollment: Arc<tokio::sync::Mutex<Option<[u8; 32]>>>,
 }
 
 impl Client {
+    fn chat_write_lock(
+        &self,
+        owner: &str,
+        group: bool,
+        id: [u8; 16],
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .chat_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let key = (owner.to_ascii_lowercase(), group, id);
+        if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(key, Arc::downgrade(&lock));
+        lock
+    }
+
     pub fn from_options(mut options: &[String]) -> Result<Self> {
         let mut address = None;
         let mut ca = None;
@@ -91,6 +118,8 @@ impl Client {
             address,
             tls: ca,
             session,
+            chat_locks: Default::default(),
+            enrollment: Default::default(),
         })
     }
 

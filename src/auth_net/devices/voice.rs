@@ -1,5 +1,10 @@
 use super::*;
-use crate::{EXCHANGE_TIMEOUT, Socket, exchange, media::create_offer, open, voice::PlatformAudio};
+use crate::{
+    EXCHANGE_TIMEOUT, Socket, exchange,
+    media::create_offer,
+    open,
+    voice::{AudioDevices, AudioSelection, PlatformAudio},
+};
 use libwebrtc::{
     MediaType,
     media_stream_track::MediaStreamTrack,
@@ -76,9 +81,11 @@ impl Client {
         target: VoiceTarget,
         status: watch::Sender<VoiceStatus>,
         muted: watch::Receiver<bool>,
+        mut selection: watch::Receiver<AudioSelection>,
+        audio_status: watch::Sender<AudioDevices>,
     ) -> Result<()> {
         let identity = self.device_store(owner)?.identity()?;
-        self.register_device(owner, session).await?;
+        self.ensure_device_registered(owner, session).await?;
         let verified = self.voice_keys(owner, session, &identity).await?;
         let mut generation = None;
         let delays = [300, 600, 1200, 2400];
@@ -93,6 +100,8 @@ impl Client {
                     &verified,
                     &status,
                     &muted,
+                    &mut selection,
+                    &audio_status,
                     &mut generation,
                 )
                 .await;
@@ -159,6 +168,8 @@ impl Client {
         verified: &BTreeMap<DeviceId, [u8; 32]>,
         status: &watch::Sender<VoiceStatus>,
         muted: &watch::Receiver<bool>,
+        selection: &mut watch::Receiver<AudioSelection>,
+        audio_status: &watch::Sender<AudioDevices>,
         last_generation: &mut Option<u64>,
     ) -> Result<()> {
         let url = format!("wss://{}/v1/voice", self.address.authority());
@@ -195,6 +206,10 @@ impl Client {
 
         let factory = PeerConnectionFactory::default();
         let audio = PlatformAudio::prepare(&factory)?;
+        let mut devices = AudioDevices::default();
+        let requested = selection.borrow_and_update().clone();
+        audio.select(&requested, &mut devices, true);
+        audio_status.send_replace(devices.clone());
         let peer = NativePeer(factory.create_peer_connection(RtcConfiguration::default())?);
         let track: MediaStreamTrack = factory.create_device_audio_track("vox-voice").into();
         track.set_enabled(false);
@@ -264,6 +279,14 @@ impl Client {
         loop {
             tokio::select! {
                 _ = status.closed() => return Ok(()),
+                Ok(()) = selection.changed() => {
+                    let requested = selection.borrow_and_update().clone();
+                    audio.select(&requested, &mut devices, false);
+                    if recording {
+                        track.set_enabled(devices.mic_running);
+                    }
+                    audio_status.send_replace(devices.clone());
+                }
                 candidate = pending.recv() => {
                     let candidate = candidate.context("Voice ICE channel closed")?;
                     if bundle.as_ref().is_none_or(|mid| candidate.mid == *mid) {
@@ -277,6 +300,7 @@ impl Client {
                     if page.participants != current_roster {
                         track.set_enabled(false);
                         audio.set_recording(false);
+                        devices.mic_running = false;
                         recording = false;
                         status.send_replace(VoiceStatus::WaitingForKeys);
                         keyed = None;
@@ -307,18 +331,27 @@ impl Client {
                         && transport.connected && peer_state == PeerConnectionState::Connected {
                         let connected = VoiceStatus::Connected { generation, epoch };
                         if *status.borrow() != connected {
-                            audio.start_playout();
+                            if !audio.start_playout() {
+                                devices.error = Some("Could not start audio output.");
+                                audio_status.send_replace(devices.clone());
+                            }
                             status.send_replace(connected);
                         }
                         let enabled = !*muted.borrow();
                         if recording != enabled {
                             recording = enabled;
-                            audio.set_recording(enabled);
-                            track.set_enabled(enabled);
+                            let started = audio.set_recording(enabled);
+                            devices.mic_running = enabled && started;
+                            track.set_enabled(enabled && started);
+                            if !started {
+                                devices.error = Some("Could not start microphone. Check Windows permissions and the selected input.");
+                                audio_status.send_replace(devices.clone());
+                            }
                         }
                     } else if recording {
                         track.set_enabled(false);
                         audio.set_recording(false);
+                        devices.mic_running = false;
                         recording = false;
                     }
                 }

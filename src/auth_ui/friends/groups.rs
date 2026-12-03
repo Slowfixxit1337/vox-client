@@ -1,5 +1,5 @@
 use super::*;
-use crate::auth_net::GroupChat;
+use crate::auth_net::{DirectMessage, GroupChat};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use vox_protocol::direct::{GroupAction, GroupListing, GroupResult, GroupView};
 
@@ -13,9 +13,16 @@ pub(super) struct GroupPanel {
     list: Vec<GroupListing>,
     selected: Option<GroupView>,
     history: Option<GroupChat>,
+    cached: Vec<DirectMessage>,
+    revision: u64,
+    history_page: usize,
     operation: Option<(String, Id)>,
     busy: bool,
     queued: bool,
+    sending: bool,
+    send_queued: bool,
+    file_queued: Option<(Id, std::path::PathBuf)>,
+    open_queued: Option<Id>,
     notice: Option<&'static str>,
     _enter: Subscription,
 }
@@ -58,9 +65,16 @@ impl GroupPanel {
             list: Vec::new(),
             selected: None,
             history: None,
+            cached: Vec::new(),
+            revision: 0,
+            history_page: 0,
             operation: None,
             busy: false,
             queued: false,
+            sending: false,
+            send_queued: false,
+            file_queued: None,
+            open_queued: None,
             notice: None,
             _enter: enter,
         }
@@ -70,9 +84,16 @@ impl GroupPanel {
         self.list.clear();
         self.selected = None;
         self.history = None;
+        self.cached.clear();
+        self.revision += 1;
+        self.history_page = 0;
         self.operation = None;
         self.busy = false;
         self.queued = false;
+        self.sending = false;
+        self.send_queued = false;
+        self.file_queued = None;
+        self.open_queued = None;
         self.notice = None;
         for field in [&self.title, &self.person, &self.fingerprint] {
             field.update(cx, |input, cx| input.set_value("", window, cx));
@@ -88,22 +109,21 @@ impl AuthView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.social.section != Section::Groups {
-            return;
-        }
+        let selected = self.social.section == Section::Groups;
         let groups = &mut self.social.groups;
         if groups.busy {
             groups.queued = true;
             return;
         }
-        let job = groups
-            .selected
-            .as_ref()
-            .map_or(Job::Control(GroupAction::List), |group| {
-                Job::Control(GroupAction::Open {
-                    id: group.listing.id,
-                })
-            });
+        let open = selected
+            .then(|| {
+                groups
+                    .open_queued
+                    .take()
+                    .or_else(|| groups.selected.as_ref().map(|group| group.listing.id))
+            })
+            .flatten();
+        let job = Job::Control(open.map_or(GroupAction::List, |id| GroupAction::Open { id }));
         self.group_job(job, window, cx);
     }
 
@@ -132,7 +152,7 @@ impl AuthView {
     }
 
     fn send_group_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let panel = &self.social.groups;
+        let panel = &mut self.social.groups;
         let Some(chat) = panel.history.as_ref().filter(|chat| chat.ready) else {
             return;
         };
@@ -140,7 +160,16 @@ impl AuthView {
         if message.is_empty() || message.len() > 1800 {
             return;
         }
-        self.group_job(Job::Sync(chat.view.listing.id, Some(message)), window, cx);
+        if panel.busy {
+            if !panel.sending && panel.file_queued.is_none() {
+                panel.send_queued = true;
+                panel.notice = Some("Message queued while the group updates.");
+                cx.notify();
+            }
+            return;
+        }
+        let id = chat.view.listing.id;
+        self.group_job(Job::Sync(id, Some(message)), window, cx);
     }
 
     pub(super) fn send_group_file(
@@ -159,13 +188,21 @@ impl AuthView {
         {
             return;
         }
-        if !panel.busy
-            && let Some(epoch) = panel
-                .history
-                .as_ref()
-                .filter(|chat| chat.ready)
-                .map(|chat| chat.view.epoch)
+        let epoch = panel
+            .history
+            .as_ref()
+            .filter(|chat| chat.ready)
+            .map(|chat| chat.view.epoch);
+        if epoch.is_some()
+            && panel.busy
+            && !panel.sending
+            && !panel.send_queued
+            && panel.file_queued.is_none()
         {
+            panel.file_queued = Some((id, path));
+            panel.notice = Some("File queued while the group updates.");
+            cx.notify();
+        } else if let Some(epoch) = epoch.filter(|_| !panel.busy) {
             self.group_job(Job::Upload(id, epoch, path), window, cx);
         } else {
             panel.notice = Some("The group is updating. Choose the file again when ready.");
@@ -196,19 +233,51 @@ impl AuthView {
         panel.notice = None;
         let sending = matches!(job, Job::Sync(_, Some(_)));
         let syncing = matches!(job, Job::Sync(..));
+        let opening = matches!(job, Job::Control(GroupAction::Open { .. }));
         let uploading = matches!(job, Job::Upload(..));
+        panel.sending = sending || uploading;
         let client = self.client.clone();
         let owner = session.username.clone();
         let token = session.token.clone();
         let generation = self.social.generation;
+        let revision = panel.revision;
+        let (cached, cached_messages) = tokio::sync::oneshot::channel();
+        if let Job::Sync(id, None) = &job
+            && panel.history.is_none()
+        {
+            let id = *id;
+            cx.spawn_in(window, async move |view, cx| {
+                let Ok(messages) = cached_messages.await else {
+                    return;
+                };
+                let _ = view.update_in(cx, |view, window, cx| {
+                    let panel = &mut view.social.groups;
+                    if view.social.generation == generation
+                        && panel.revision == revision
+                        && panel.busy
+                        && panel
+                            .selected
+                            .as_ref()
+                            .is_some_and(|group| group.listing.id == id)
+                    {
+                        panel.cached = messages;
+                        view.refresh_chat_previews(AttachmentScope::Group(id), window, cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         let task = self.runtime.spawn(async move {
             Ok::<_, anyhow::Error>(match job {
                 Job::Control(action) => {
                     JobResult::Control(client.group_request(&token, action).await?)
                 }
-                Job::Sync(id, text) => {
-                    JobResult::Synced(client.sync_group_chat(&owner, &token, id, text).await?)
-                }
+                Job::Sync(id, text) => JobResult::Synced(
+                    client
+                        .sync_group_chat_with_cache(&owner, &token, id, text, Some(cached))
+                        .await?,
+                ),
                 Job::Upload(id, epoch, path) => {
                     let file = client
                         .upload_attachment(&token, AttachmentScope::Group(id), epoch, &path)
@@ -235,6 +304,12 @@ impl AuthView {
                 }
                 let panel = &mut view.social.groups;
                 panel.busy = false;
+                panel.sending = false;
+                panel.cached.clear();
+                if panel.revision != revision {
+                    view.refresh_groups(window, cx);
+                    return;
+                }
                 let next = match result {
                     Ok(Ok(JobResult::Control(GroupResult::List(list)))) => {
                         panel.list = list;
@@ -248,6 +323,9 @@ impl AuthView {
                             .is_none_or(|old| old.listing.id != id)
                         {
                             panel.history = None;
+                            panel.send_queued = false;
+                            panel.file_queued = None;
+                            panel.history_page = 0;
                             panel
                                 .draft
                                 .update(cx, |input, cx| input.set_value("", window, cx));
@@ -287,6 +365,8 @@ impl AuthView {
                     }
                     Ok(Ok(JobResult::Control(GroupResult::Rejected(error)))) => {
                         panel.history = None;
+                        panel.send_queued = false;
+                        panel.file_queued = None;
                         panel.notice = Some(social_error(error));
                         None
                     }
@@ -296,10 +376,17 @@ impl AuthView {
                         None
                     }
                     _ => {
-                        if syncing {
+                        if syncing || opening {
                             panel.history = None;
                         }
-                        panel.notice = Some(if uploading {
+                        let cancelled = panel.history.is_none() && (panel.send_queued || panel.file_queued.is_some());
+                        if cancelled {
+                            panel.send_queued = false;
+                            panel.file_queued = None;
+                        }
+                        panel.notice = Some(if cancelled {
+                            "Couldn't confirm group access. Your queued message or file was not sent."
+                        } else if uploading {
                             "Couldn't send the file. Check access and the 8 MiB file limit."
                         } else if syncing {
                             "Couldn't sync the group. Verify the required devices and refresh."
@@ -309,18 +396,82 @@ impl AuthView {
                         None
                     }
                 };
+                if let Some(id) = panel.selected.as_ref().map(|group| group.listing.id) {
+                    view.refresh_chat_previews(AttachmentScope::Group(id), window, cx);
+                }
                 cx.notify();
                 if let Some(next) = next {
                     if view.social.section == Section::Groups {
                         view.group_job(next, window, cx);
                     }
-                } else if std::mem::take(&mut view.social.groups.queued) {
-                    view.refresh_groups(window, cx);
+                } else {
+                    let panel = &mut view.social.groups;
+                    let ready = panel.history.as_ref().is_some_and(|chat| chat.ready);
+                    let active = view.social.section == Section::Groups;
+                    if active && ready && std::mem::take(&mut panel.send_queued) {
+                        view.send_group_text(window, cx);
+                    } else if active && ready && let Some((id, path)) = panel.file_queued.take() {
+                        view.send_group_file(id, path, window, cx);
+                    } else {
+                        if panel.send_queued || panel.file_queued.is_some() {
+                            panel.notice = Some("Waiting for the group to be ready to send.");
+                        }
+                        if std::mem::take(&mut panel.queued) {
+                            view.refresh_groups(window, cx);
+                        }
+                    }
                 }
             });
         })
         .detach();
         cx.notify();
+    }
+
+    pub(super) fn hide_group_history(&mut self) {
+        let panel = &mut self.social.groups;
+        panel.revision += 1;
+        panel.cached.clear();
+        panel.history = None;
+        panel.send_queued = false;
+        panel.file_queued = None;
+    }
+
+    pub(super) fn group_history(&self, id: Id) -> Option<&[DirectMessage]> {
+        let panel = &self.social.groups;
+        panel
+            .selected
+            .as_ref()
+            .filter(|group| group.listing.id == id)?;
+        panel
+            .history
+            .as_ref()
+            .map(|chat| chat.messages.as_slice())
+            .or_else(|| (!panel.cached.is_empty()).then_some(panel.cached.as_slice()))
+    }
+
+    pub(super) fn groups_sidebar(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        self.social
+            .groups
+            .list
+            .iter()
+            .filter(|group| !group.invited)
+            .map(|group| {
+                let id = group.id;
+                button(format!("sidebar-group-{}", hex::encode(id)), "", false)
+                    .accessibility_label(format!("Open group {}", group.title))
+                    .child(div().truncate().child(group.title.clone()))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        let panel = &mut view.social.groups;
+                        panel.open_queued = Some(id);
+                        if view.social.section == Section::Groups {
+                            view.refresh_groups(window, cx);
+                        } else {
+                            view.select_social(Section::Groups, window, cx);
+                        }
+                    }))
+                    .into_any_element()
+            })
+            .collect()
     }
 
     pub(super) fn groups_panel(&self, owner: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -436,6 +587,16 @@ impl AuthView {
         let panel = &self.social.groups;
         let id = group.listing.id;
         let ready = panel.history.as_ref().is_some_and(|chat| chat.ready);
+        let history = panel
+            .history
+            .as_ref()
+            .map_or(panel.cached.as_slice(), |chat| chat.messages.as_slice());
+        let page = panel
+            .history_page
+            .min(history.len().saturating_sub(1) / HISTORY_PAGE_SIZE);
+        let range = history_page(history.len(), page);
+        let older = range.start != 0;
+        let newer = range.end != history.len();
         div()
             .flex_1()
             .min_h_0()
@@ -447,13 +608,19 @@ impl AuthView {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(button("group-back", "Back to groups", panel.busy).on_click(
-                        cx.listener(|view, _, window, cx| {
-                            view.social.groups.selected = None;
-                            view.social.groups.history = None;
-                            view.refresh_groups(window, cx);
-                        }),
-                    ))
+                    .child(
+                        button("group-back", "Back to groups", false).on_click(cx.listener(
+                            |view, _, window, cx| {
+                                view.social.groups.selected = None;
+                                view.social.groups.send_queued = false;
+                                view.social.groups.file_queued = None;
+                                view.social.groups.history = None;
+                                view.social.groups.cached.clear();
+                                view.social.groups.revision += 1;
+                                view.refresh_groups(window, cx);
+                            },
+                        )),
+                    )
                     .child(div().flex_1().child(group.listing.title.clone()))
                     .child(button("group-refresh", "Refresh", panel.busy).on_click(
                         cx.listener(|view, _, window, cx| view.refresh_groups(window, cx)),
@@ -545,12 +712,32 @@ impl AuthView {
                     .when(!ready, |body| {
                         body.child("Waiting for the current secure epoch.")
                     })
+                    .when(older || newer, |list| {
+                        list.child(
+                            div().flex().gap(px(6.)).children(
+                                [
+                                    ("group-older", "Older", !older, page + 1),
+                                    ("group-newer", "Newer", !newer, page.saturating_sub(1)),
+                                ]
+                                .map(
+                                    |(id, label, disabled, page)| {
+                                        button(id, label, disabled).on_click(cx.listener(
+                                            move |view, _, _, cx| {
+                                                view.social.groups.history_page = page;
+                                                cx.notify();
+                                            },
+                                        ))
+                                    },
+                                ),
+                            ),
+                        )
+                    })
                     .children(
-                        panel
-                            .history
+                        history
                             .iter()
-                            .flat_map(|chat| &chat.messages)
                             .enumerate()
+                            .skip(range.start)
+                            .take(range.len())
                             .map(|(index, message)| {
                                 div()
                                     .child(div().text_color(rgb(MUTED)).child(if message.mine {
@@ -579,22 +766,38 @@ impl AuthView {
                                 .bg(rgb(FIELD))
                                 .rounded(px(8.))
                                 .w_full()
-                                .disabled(!ready || panel.busy),
+                                .disabled(panel.sending || panel.send_queued),
                         ),
                     )
                     .child(
-                        button("group-attach", "Attach file", panel.busy || !ready).on_click(
-                            cx.listener({
-                                let id = group.listing.id;
-                                move |view, _, window, cx| {
-                                    view.pick_chat_file(AttachmentScope::Group(id), window, cx)
-                                }
-                            }),
-                        ),
+                        button(
+                            "group-attach",
+                            "Attach file",
+                            panel.sending
+                                || panel.send_queued
+                                || panel.file_queued.is_some()
+                                || !ready,
+                        )
+                        .on_click(cx.listener({
+                            let id = group.listing.id;
+                            move |view, _, window, cx| {
+                                view.pick_chat_file(AttachmentScope::Group(id), window, cx)
+                            }
+                        })),
                     )
-                    .child(button("group-send", "Send", panel.busy || !ready).on_click(
-                        cx.listener(|view, _, window, cx| view.send_group_text(window, cx)),
-                    )),
+                    .child(
+                        button(
+                            "group-send",
+                            "Send",
+                            panel.sending
+                                || panel.send_queued
+                                || panel.file_queued.is_some()
+                                || !ready,
+                        )
+                        .on_click(
+                            cx.listener(|view, _, window, cx| view.send_group_text(window, cx)),
+                        ),
+                    ),
             )
             .into_any_element()
     }

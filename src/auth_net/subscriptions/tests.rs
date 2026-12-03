@@ -171,10 +171,20 @@ async fn wss_product_voice_three_devices_rotate_after_revocation() -> Result<()>
         updates.push(update);
         tasks.spawn(async move {
             let (_mute, muted) = watch::channel(true);
+            let (_select, selection) = watch::channel(crate::voice::AudioSelection::default());
+            let (audio, _devices) = watch::channel(crate::voice::AudioDevices::default());
             (
                 name,
                 client
-                    .run_voice(name, &token, VoiceTarget::Channel(channel), status, muted)
+                    .run_voice(
+                        name,
+                        &token,
+                        VoiceTarget::Channel(channel),
+                        status,
+                        muted,
+                        selection,
+                        audio,
+                    )
                     .await,
             )
         });
@@ -290,10 +300,20 @@ async fn wss_product_voice_three_devices_rotate_after_revocation() -> Result<()>
     );
     let (status, _notice) = watch::channel(VoiceStatus::Connecting);
     let (_mute, muted) = watch::channel(true);
+    let (_select, selection) = watch::channel(crate::voice::AudioSelection::default());
+    let (audio, _devices) = watch::channel(crate::voice::AudioDevices::default());
     assert!(
-        a.run_voice(a_name, &a_token, VoiceTarget::Call(call_id), status, muted)
-            .await
-            .is_err()
+        a.run_voice(
+            a_name,
+            &a_token,
+            VoiceTarget::Call(call_id),
+            status,
+            muted,
+            selection,
+            audio
+        )
+        .await
+        .is_err()
     );
     assert!(matches!(
         b.call(Operation::Call {
@@ -312,10 +332,20 @@ async fn wss_product_voice_three_devices_rotate_after_revocation() -> Result<()>
         updates.push(update);
         tasks.spawn(async move {
             let (_mute, muted) = watch::channel(true);
+            let (_select, selection) = watch::channel(crate::voice::AudioSelection::default());
+            let (audio, _devices) = watch::channel(crate::voice::AudioDevices::default());
             (
                 name,
                 client
-                    .run_voice(name, &token, VoiceTarget::Call(call_id), status, muted)
+                    .run_voice(
+                        name,
+                        &token,
+                        VoiceTarget::Call(call_id),
+                        status,
+                        muted,
+                        selection,
+                        audio,
+                    )
                     .await,
             )
         });

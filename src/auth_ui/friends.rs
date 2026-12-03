@@ -2,6 +2,7 @@ use super::*;
 use crate::auth_net::Attachment;
 use gpui_kit::base::Button;
 use gpui_kit::component::text::{MarkdownExtensions, TextView};
+use std::{collections::HashMap, sync::Arc};
 #[cfg(feature = "webrtc")]
 mod calls;
 mod community;
@@ -20,6 +21,13 @@ use vox_protocol::social::{
 const SURFACE: u32 = 0x0a0a0a;
 const PANEL: u32 = 0x141414;
 const LINE: u32 = 0x2a2a2a;
+
+const HISTORY_PAGE_SIZE: usize = 100;
+
+fn history_page(len: usize, page: usize) -> std::ops::Range<usize> {
+    let end = len.saturating_sub(page.saturating_mul(HISTORY_PAGE_SIZE));
+    end.saturating_sub(HISTORY_PAGE_SIZE)..end
+}
 
 fn chat_markdown(id: (&'static str, usize), text: &str) -> TextView {
     TextView::markdown(id, text.to_owned())
@@ -59,25 +67,148 @@ impl AuthView {
             return chat_markdown((id, index), text).into_any_element();
         };
         let message = text.to_owned();
+        let preview = (self.social.preview_scope == Some(scope))
+            .then(|| {
+                self.social
+                    .previews
+                    .get(&file.object)
+                    .and_then(|preview| preview.image.as_ref())
+            })
+            .flatten();
         div()
             .flex()
-            .gap(px(8.))
-            .items_center()
+            .flex_col()
+            .gap(px(4.))
+            .children(preview.map(|preview| {
+                gpui_kit::img(preview.clone())
+                    .w(px(320.))
+                    .max_w_full()
+                    .h(px(160.))
+                    .object_fit(gpui_kit::ObjectFit::Contain)
+            }))
             .child(
                 div()
-                    .truncate()
-                    .child(format!("{} · {} bytes", file.name, file.size)),
-            )
-            .child(
-                button(("download-file", index), "Save file", false).on_click(cx.listener(
-                    move |view, _, window, cx| {
-                        if let Some(file) = Attachment::from_message(&message) {
-                            view.save_chat_file(scope, file, window, cx);
-                        }
-                    },
-                )),
+                    .flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        div()
+                            .truncate()
+                            .child(format!("{} · {} bytes", file.name, file.size)),
+                    )
+                    .child(
+                        button(("download-file", index), "Save file", false).on_click(cx.listener(
+                            move |view, _, window, cx| {
+                                if let Some(file) = Attachment::from_message(&message) {
+                                    view.save_chat_file(scope, file, window, cx);
+                                }
+                            },
+                        )),
+                    ),
             )
             .into_any_element()
+    }
+
+    fn refresh_chat_previews(
+        &mut self,
+        scope: AttachmentScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Screen::Friends(session) = &self.screen else {
+            return;
+        };
+        let history = match scope {
+            AttachmentScope::Direct(id) if self.social.section == Section::ChatRequests => {
+                self.direct_history(id)
+            }
+            AttachmentScope::Group(id) if self.social.section == Section::Groups => {
+                self.group_history(id)
+            }
+            _ => return,
+        };
+        let Some(history) = history else {
+            if self.social.preview_scope == Some(scope) {
+                self.social.clear_previews();
+            }
+            return;
+        };
+        let files: Vec<_> = history
+            .iter()
+            .rev()
+            .filter_map(|message| Attachment::from_message(&message.text))
+            .filter(Attachment::is_image)
+            .take(16)
+            .collect();
+        if self.social.preview_scope != Some(scope) {
+            self.social.clear_previews();
+            self.social.preview_scope = Some(scope);
+        }
+        self.social
+            .previews
+            .retain(|id, _| files.iter().any(|file| file.object == *id));
+        let files: Vec<_> = files
+            .into_iter()
+            .filter(|file| {
+                let item = self.social.previews.entry(file.object).or_default();
+                if item.pending
+                    || item
+                        .checked_at
+                        .is_some_and(|check| check.elapsed() < Duration::from_secs(12))
+                {
+                    return false;
+                }
+                item.pending = true;
+                true
+            })
+            .collect();
+        if files.is_empty() {
+            return;
+        }
+        let revision = self.social.preview_revision;
+        let client = self.client.clone();
+        let owner = session.username.clone();
+        let token = zeroize::Zeroizing::new(session.token.clone());
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(16);
+        let task = self.runtime.spawn(async move {
+            for file in files {
+                if sender.is_closed() {
+                    break;
+                }
+                let thumbnail = client
+                    .attachment_thumbnail(&owner, &token, scope, &file)
+                    .await
+                    .ok();
+                if sender.send((file.object, thumbnail)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            while let Some((id, thumbnail)) = receiver.recv().await {
+                let current = view
+                    .update_in(cx, |view, _, cx| {
+                        if view.social.preview_revision != revision {
+                            return false;
+                        }
+                        if let Some(preview) = view.social.previews.get_mut(&id) {
+                            preview.pending = false;
+                            preview.checked_at = Some(Instant::now());
+                            preview.image = thumbnail.map(|image| {
+                                Arc::new(gpui_kit::RenderImage::new([image::Frame::new(image)]))
+                            });
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !current {
+                    break;
+                }
+            }
+            task.abort();
+        })
+        .detach();
     }
 
     fn pick_chat_file(
@@ -187,14 +318,11 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Self; 7] = [
+    const HOME_TABS: [Self; 4] = [
         Self::Friends,
         Self::Requests,
         Self::AddFriend,
         Self::Privacy,
-        Self::Communities,
-        Self::ChatRequests,
-        Self::Groups,
     ];
 
     fn icon(self) -> Option<&'static [u8]> {
@@ -239,6 +367,13 @@ struct Directory {
     open_actions: Option<[u8; 16]>,
 }
 
+#[derive(Default)]
+struct Preview {
+    image: Option<Arc<gpui_kit::RenderImage>>,
+    checked_at: Option<Instant>,
+    pending: bool,
+}
+
 pub(super) struct SocialView {
     pub(super) target: Entity<InputState>,
     pub(super) search: Entity<InputState>,
@@ -253,6 +388,9 @@ pub(super) struct SocialView {
     community: community::Communities,
     direct: direct::DirectView,
     groups: groups::GroupPanel,
+    preview_scope: Option<AttachmentScope>,
+    preview_revision: u64,
+    previews: HashMap<[u8; 16], Preview>,
     #[cfg(feature = "webrtc")]
     calls: calls::Calls,
 }
@@ -273,6 +411,9 @@ impl SocialView {
             community: community::Communities::new(window, cx),
             direct: direct::DirectView::new(window, cx),
             groups: groups::GroupPanel::new(window, cx),
+            preview_scope: None,
+            preview_revision: 0,
+            previews: HashMap::new(),
             #[cfg(feature = "webrtc")]
             calls: calls::Calls::default(),
         }
@@ -290,6 +431,7 @@ impl SocialView {
         self.community.reset(window, cx);
         self.direct.reset(window, cx);
         self.groups.reset(window, cx);
+        self.clear_previews();
         #[cfg(feature = "webrtc")]
         {
             self.calls = calls::Calls::default();
@@ -298,6 +440,12 @@ impl SocialView {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.target
             .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    fn clear_previews(&mut self) {
+        self.preview_scope = None;
+        self.preview_revision += 1;
+        self.previews.clear();
     }
 
     fn selection_top(&self, now: Instant, reduced_motion: bool) -> (f32, bool) {
@@ -324,6 +472,7 @@ impl AuthView {
             let (top, _) = self.social.selection_top(now, reduced_motion);
             self.social.transition = (!reduced_motion).then_some((now, top));
             self.social.section = section;
+            self.social.clear_previews();
             self.social.directory.notice = None;
             self.social.directory.request_to_show = None;
             self.social.directory.confirm_removal = None;
@@ -360,6 +509,11 @@ impl AuthView {
                 .is_some_and(|at| at.elapsed() >= REFRESH_INTERVAL)
         {
             self.refresh_friends(window, cx);
+            match self.social.section {
+                Section::ChatRequests => self.refresh_direct(window, cx),
+                Section::Groups => self.refresh_groups(window, cx),
+                _ => {}
+            }
         }
     }
 
@@ -551,24 +705,25 @@ impl AuthView {
                     .flex()
                     .flex_col()
                     .gap(px(ROW_GAP))
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .top(px(top))
-                            .h(px(ROW_HEIGHT))
-                            .rounded(px(8.))
-                            .bg(rgb(SURFACE)),
-                    )
-                    .children(Section::ALL.into_iter().map(|tab| {
+                    .when(Section::HOME_TABS.contains(&section), |nav| {
+                        nav.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .top(px(top))
+                                .h(px(ROW_HEIGHT))
+                                .rounded(px(8.))
+                                .bg(rgb(SURFACE)),
+                        )
+                    })
+                    .children(Section::HOME_TABS.into_iter().map(|tab| {
                         let count = match tab {
                             Section::Requests => directory
                                 .contacts
                                 .iter()
                                 .filter(|contact| contact.relationship == Relationship::Incoming)
                                 .count(),
-                            Section::Communities => self.social.community.unread_channels(),
                             _ => 0,
                         };
                         Button::new(tab.label())
@@ -604,7 +759,25 @@ impl AuthView {
                     })),
             )
             .child(div().mx(px(6.)).my(px(12.)).h(px(1.)).bg(rgb(LINE)))
-            .child(div().flex_1())
+            .child(
+                div()
+                    .id("sidebar-chats")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(ROW_GAP))
+                    .children([Section::ChatRequests, Section::Groups].map(|tab| {
+                        button(tab.label(), tab.label(), false)
+                            .when(section == tab, |row| row.bg(rgb(SURFACE)))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.select_social(tab, window, cx);
+                            }))
+                    }))
+                    .children(self.direct_sidebar(cx))
+                    .children(self.groups_sidebar(cx)),
+            )
             .child(
                 div()
                     .mb(px(8.))
@@ -712,7 +885,35 @@ impl AuthView {
                                         view.select_social(Section::Friends, window, cx);
                                     })),
                             )
-                            .child(div().w(px(24.)).h(px(1.)).bg(rgb(LINE))),
+                            .child(div().w(px(24.)).h(px(1.)).bg(rgb(LINE)))
+                            .child(
+                                button("community-rail", "", false)
+                                    .accessibility_label("Communities")
+                                    .w_full()
+                                    .px_0()
+                                    .text_xs()
+                                    .when(section == Section::Communities, |row| row.bg(rgb(PANEL)))
+                                    .child(if self.social.community.unread_channels() > 0 {
+                                        "◉"
+                                    } else {
+                                        "◎"
+                                    })
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.select_social(Section::Communities, window, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("joined-communities")
+                                    .min_h_0()
+                                    .flex_1()
+                                    .overflow_y_scroll()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .children(self.community_rail(cx)),
+                            ),
                     )
                     .child(sidebar)
                     .child(
@@ -1362,24 +1563,21 @@ fn icon_button(
         .child(icon(bytes, 16., TEXT))
 }
 
-pub(super) fn place_window(window: &Window, show_friends: bool) {
+pub(super) fn place_window(hwnd: HWND, scale: f32, show_friends: bool) {
     use windows::Win32::{
         Graphics::Gdi::{
             GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
         },
         UI::WindowsAndMessaging::{
-            SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow,
+            IsWindow, IsZoomed, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow,
         },
     };
 
-    let Ok(RawWindowHandle::Win32(handle)) =
-        HasWindowHandle::window_handle(window).map(|handle| handle.as_raw())
-    else {
-        return;
-    };
-    let hwnd = HWND(handle.hwnd.get() as _);
     unsafe {
-        if window.is_maximized() {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return;
+        }
+        if IsZoomed(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
         let _ = SetWindowRgn(hwnd, None, true);
@@ -1394,7 +1592,6 @@ pub(super) fn place_window(window: &Window, show_friends: bool) {
             && GetClientRect(hwnd, &mut client).is_ok()
             && GetWindowRect(hwnd, &mut frame).is_ok()
         {
-            let scale = window.scale_factor();
             let work = info.rcWork;
             let (width, height) = if show_friends {
                 (1152., 648.)
@@ -1418,7 +1615,7 @@ pub(super) fn place_window(window: &Window, show_friends: bool) {
         }
     }
     if !show_friends {
-        clip_card(window);
+        clip_card(hwnd, scale);
     }
 }
 

@@ -81,6 +81,11 @@ bool AudioDeviceController::set_recording_device(uint16_t index) const {
 }
 
 bool AudioDeviceController::set_playout_device_by_guid(rust::String guid) const {
+#if defined(WEBRTC_WIN)
+  if (guid == "windows-default") {
+    return adm_proxy_->SetPlayoutDevice(webrtc::AudioDeviceModule::kDefaultDevice) == 0;
+  }
+#endif
   int16_t count = adm_proxy_->PlayoutDevices();
   std::string target_guid = std::string(guid.c_str());
 
@@ -134,6 +139,11 @@ bool AudioDeviceController::set_playout_device_by_guid(rust::String guid) const 
 }
 
 bool AudioDeviceController::set_recording_device_by_guid(rust::String guid) const {
+#if defined(WEBRTC_WIN)
+  if (guid == "windows-default") {
+    return adm_proxy_->SetRecordingDevice(webrtc::AudioDeviceModule::kDefaultDevice) == 0;
+  }
+#endif
   int16_t count = adm_proxy_->RecordingDevices();
   std::string target_guid = std::string(guid.c_str());
 

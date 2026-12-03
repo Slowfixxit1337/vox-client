@@ -53,6 +53,20 @@ pub(super) struct Identity {
 }
 
 impl Client {
+    pub(crate) async fn ensure_device_registered(
+        &self,
+        username: &str,
+        session: &str,
+    ) -> Result<()> {
+        let session_id: [u8; 32] = Sha256::digest(session.as_bytes()).into();
+        let mut enrolled = self.enrollment.lock().await;
+        if *enrolled != Some(session_id) {
+            self.register_device(username, session).await?;
+            *enrolled = Some(session_id);
+        }
+        Ok(())
+    }
+
     pub async fn register_device(&self, username: &str, session: &str) -> Result<()> {
         let identity = self.device_store(username)?.identity()?;
         let public_key = identity.public_key();
@@ -79,7 +93,7 @@ impl Client {
     }
 
     pub async fn device_catalog(&self, username: &str, session: &str) -> Result<DeviceSnapshot> {
-        self.register_device(username, session).await?;
+        self.ensure_device_registered(username, session).await?;
         self.bound_device_catalog(username, session).await
     }
 
@@ -214,6 +228,24 @@ impl openmls_traits::signatures::Signer for Identity {
 
     fn signature_scheme(&self) -> openmls_traits::types::SignatureScheme {
         openmls_traits::types::SignatureScheme::ED25519
+    }
+}
+
+impl DeviceStore {
+    pub(super) fn read_thumbnail(&self, key: &str) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        self.read_bounded(
+            &self.base.join("thumbnails").join(key),
+            key.as_bytes(),
+            512 * 1024,
+        )
+    }
+
+    pub(super) fn save_thumbnail(&self, key: &str, data: &[u8]) -> Result<()> {
+        self.create(
+            &self.base.join("thumbnails").join(key),
+            key.as_bytes(),
+            data,
+        )
     }
 }
 
